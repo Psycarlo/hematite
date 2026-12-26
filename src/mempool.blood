@@ -119,27 +119,42 @@ fn Mempool.push_row(mut m: Mempool, script: [u8], row: MemRow) {
     m.history.insert(key, move rows)
 }
 
-fn Mempool.drop_rows(mut m: Mempool, script: [u8], id: Id) {
-    let key = Id { raw: std.crypto.sha256(script) }
+fn compare_ids(a: Id, b: Id) -> std.Ordering { std.bytes.cmp(a.raw, b.raw) }
+
+/// Sorts `ids` and leaves each one once.
+fn distinct(move ids: Vec<Id>) -> Vec<Id> {
+    ids.sort_unstable_by(compare_ids)
+    let out: Vec<Id> = []
+    for i in 0..ids.len() {
+        if i == 0 || ids[i] != ids[i - 1] { out.push(ids[i]) }
+    }
+    out
+}
+
+/// Takes the rows of transactions that are gone out of the history of the script hash `key`.
+fn Mempool.drop_rows(mut m: Mempool, key: Id) {
     let .Some(rows) = m.history.remove(key) else { return }
     m.touched.add(Short.of(key.raw))
     let rest: Vec<MemRow> = []
     for i in 0..rows.len() {
-        if rows[i].id != id { rest.push(rows[i]) }
+        if m.txs.contains(rows[i].id) { rest.push(rows[i]) }
     }
     if rest.len() > 0 { m.history.insert(key, move rest) }
 }
 
-/// Notes the scripts of what spends from the transaction `id`, which has `outputs` outputs and just
-/// came or went: having an unconfirmed parent is a part of their history.
-fn Mempool.touch_children(mut m: Mempool, id: Id, outputs: u64) {
-    let keys: Vec<Short> = []
-    let last = id
+/// Adds what spends from the transaction `id`, which has `outputs` outputs, to `children`.
+fn Mempool.push_children(m: Mempool, id: Id, outputs: u64, mut children: Vec<Id>) {
     for i in 0..outputs {
-        let .Some(s) = m.spenders.get_cloned(OutPoint { id: id.raw, vout: i.to_u32() }) else { continue }
-        if s.id == last { continue }
-        last = s.id
-        let .Some(e) = m.txs.get_view(s.id) else { continue }
+        if m.spenders.get_cloned(OutPoint { id: id.raw, vout: i.to_u32() }) is .Some(s) { children.push(s.id) }
+    }
+}
+
+/// Notes the scripts of `children`, whose parents just came or went: having an unconfirmed parent
+/// is a part of their history.
+fn Mempool.touch_children(mut m: Mempool, move children: Vec<Id>) {
+    let keys: Vec<Short> = []
+    for id in distinct(move children) {
+        let .Some(e) = m.txs.get_view(id) else { continue }
         for k in 0..e.tx.prevouts.len() { keys.push(Short.of(std.crypto.sha256(e.tx.prevouts[k].script))) }
         let at: u64 = 0
         let t = try { take_tx(e.tx.raw, mut at)? } catch { Truncated { .. } => continue }
@@ -185,7 +200,9 @@ pub fn Mempool.add(mut m: Mempool, move tx: MemTx, seen: u64) {
     m.seq = m.seq + 1
     m.changed = true
     m.txs.insert(id, Entry { tx: move tx, seq: m.seq })
-    m.touch_children(id, t.outputs.len())
+    let children: Vec<Id> = []
+    m.push_children(id, t.outputs.len(), mut children)
+    m.touch_children(move children)
 }
 
 /// Takes out the transaction `id` and everything that spends from it.
@@ -202,23 +219,32 @@ fn Mempool.evict(mut m: Mempool, id: Id) {
                 if m.spenders.get_cloned(OutPoint { id: next.raw, vout: i.to_u32() }) is .Some(s) { left.push(s.id) }
             }
         }
-        m.drop(next)
+        m.drop([next])
     }
 }
 
-/// Takes out the transaction `id`, if it is there. What spends from it stays.
-pub fn Mempool.drop(mut m: Mempool, id: Id) {
-    let .Some(e) = m.txs.remove(id) else { return }
-    m.changed = true
-    let at: u64 = 0
-    let t = try { take_tx(e.tx.raw, mut at)? } catch { Truncated { .. } => return }
-    for i in 0..t.outputs.len() { m.drop_rows(cut(e.tx.raw, t.outputs[i].script), id) }
-    for i in 0..t.inputs.len() {
-        m.drop_rows(e.tx.prevouts[i].script, id)
-        let prev = OutPoint { id: t.inputs[i].prev_txid(e.tx.raw), vout: t.inputs[i].prev_vout(e.tx.raw) }
-        let _ = m.spenders.remove(prev)
+/// Takes out the transactions `ids`, those that are there. What spends from them stays.
+///
+/// The history of a script is gone through once, however many of its rows leave: all clients wait
+/// meanwhile, and anyone can fill a block with payments to one script.
+pub fn Mempool.drop(mut m: Mempool, ids: [Id]) {
+    let keys: Vec<Id> = []
+    let children: Vec<Id> = []
+    for id in ids {
+        let .Some(e) = m.txs.remove(id) else { continue }
+        m.changed = true
+        let at: u64 = 0
+        let t = try { take_tx(e.tx.raw, mut at)? } catch { Truncated { .. } => continue }
+        for i in 0..t.outputs.len() { keys.push(Id { raw: std.crypto.sha256(cut(e.tx.raw, t.outputs[i].script)) }) }
+        for i in 0..t.inputs.len() {
+            keys.push(Id { raw: std.crypto.sha256(e.tx.prevouts[i].script) })
+            let prev = OutPoint { id: t.inputs[i].prev_txid(e.tx.raw), vout: t.inputs[i].prev_vout(e.tx.raw) }
+            let _ = m.spenders.remove(prev)
+        }
+        m.push_children(id, t.outputs.len(), mut children)
     }
-    m.touch_children(id, t.outputs.len())
+    for key in distinct(move keys) { m.drop_rows(key) }
+    m.touch_children(move children)
 }
 
 /// The output that `prev` names, when its transaction is unconfirmed.

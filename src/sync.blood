@@ -107,17 +107,17 @@ fn fetch_blocks(mut r: Rpc, mut batch: Batch, mut prev: [u8; 32], from: u32, to:
 fn publish(mut st: Store, live: std.sync.Mutex<Live>, from_tx: u32) needs { std.sys.Fs } {
     live.with { l =>
         l.cat = st.cat.clone_of()
+        let mined: Vec<Id> = []
         if (st.ix.tx_count() - from_tx).to_u64() <= l.pool.txs.len() {
-            for tx in from_tx..st.ix.tx_count() { l.pool.drop(Id { raw: st.ix.txid(tx) }) }
+            for tx in from_tx..st.ix.tx_count() { mined.push(Id { raw: st.ix.txid(tx) }) }
         } else {
-            let mined: Vec<Id> = []
             for id in l.pool.txs.keys_view() {
                 if st.ix.find_tx(id.raw) is .Some(tx) {
                     if tx >= from_tx { mined.push(id) }
                 }
             }
-            for id in mined { l.pool.drop(id) }
         }
+        l.pool.drop(mined)
         l.pool.touched.join(st.touched)
     }
     st.touched = Touched.new()
@@ -333,7 +333,7 @@ pub fn sync_pool(st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, now: u64) ->
         for i in 0..have.len {
             if have[i].seq <= seen && !listed.contains(have[i].tx.id) { gone.push(have[i].tx.id) }
         }
-        for id in gone { l.pool.drop(id) }
+        l.pool.drop(gone)
         let want: Vec<Id> = []
         for id in listed.keys_view() {
             if !l.pool.txs.contains(id) { want.push(id) }

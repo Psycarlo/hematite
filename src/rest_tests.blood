@@ -105,15 +105,15 @@ test "replies about the mempool" {
         let other = make_tx([Coin { id: c.ids[7], vout: 0 }], [(60, 0x65)])
         assert admit(st.ix, live, [other.clone()], ANY_SEQ)
         live.with { l =>
-            l.pool.drop(Id { raw: sha256d(child) })
-            l.pool.drop(Id { raw: sha256d(parent) })
+            l.pool.drop([Id { raw: sha256d(child) }])
+            l.pool.drop([Id { raw: sha256d(parent) }])
             l.pool.refresh_totals(2)
         }
         assert ask(mut w, live, "/tx/${name_of(c.ids[7])}/outspend/0").contains(name_of(sha256d(other)))
         assert ask(mut w, live, "/mempool/txids") == "200 [\"${name_of(sha256d(other))}\"]"
         assert ask(mut w, live, "${script_path(0x64)}/utxo") == "200 []"
         live.with { l =>
-            l.pool.drop(Id { raw: sha256d(other) })
+            l.pool.drop([Id { raw: sha256d(other) }])
             assert l.pool.txs.len() == 0
             assert l.pool.history.len() == 0
             assert l.pool.spenders.len() == 0

@@ -59,8 +59,41 @@ test "a mined transaction leaves its children" {
         let child_id = child.id
         m.add(move parent, 0)
         m.add(move child, 1)
-        m.drop(id)
+        m.drop([id])
         assert m.txs.len() == 1 && m.txs.contains(child_id)
         assert m.output(OutPoint { id: child_id.raw, vout: 0 }) is .Some(_)
+    }
+}
+
+test "transactions that are mined together leave a shared history at once" {
+    provide { std.sys.Random.Live } {
+        let m = Mempool.new()?
+        let ids: Vec<Id> = []
+        for n in 0..4 {
+            let tx = pool_tx([Coin { id: [n.to_u8() + 1; 32], vout: 0 }], 0x62)
+            tx.raw = make_tx([Coin { id: [n.to_u8() + 1; 32], vout: 0 }], [(1, 0x62), (2, 0x63), (3, 0x62)])
+            tx.id = Id { raw: sha256d(tx.raw) }
+            ids.push(tx.id)
+            m.add(move tx, ANY_SEQ)
+        }
+        let child = pool_tx([Coin { id: ids[2].raw, vout: 0 }, Coin { id: ids[2].raw, vout: 1 }], 0x64)
+        let child_id = child.id
+        m.add(move child, ANY_SEQ)
+        assert row_count(m, 0x61) == 6 && row_count(m, 0x62) == 8 && row_count(m, 0x63) == 4
+        let from = m.touched.end()
+        // One that is not there, and one named twice.
+        m.drop([ids[2], Id { raw: [7; 32] }, ids[0], ids[2]])
+        assert m.txs.len() == 3 && m.txs.contains(ids[1]) && m.txs.contains(ids[3]) && m.txs.contains(child_id)
+        assert row_count(m, 0x61) == 4 && row_count(m, 0x63) == 2
+        let .Some(rows) = m.history.get_view(Id { raw: script_hash_of(0x62) }) else { assert false; return }
+        let left = ""
+        for i in 0..rows.len() { left = "$left${rows[i].id == ids[1]} ${rows[i].index}; " }
+        assert left == "true 0; true 2; false 0; false 2; "
+        assert m.spenders.len() == 4
+        // The child's history changed too: its parent is confirmed now.
+        let .Some(touched) = m.touched.since(from) else { assert false; return }
+        for byte in [0x61u8, 0x62, 0x63, 0x64] { assert touched.contains(Short.of(script_hash_of(byte))) }
+        m.drop([ids[1], ids[3], child_id])
+        assert m.txs.len() == 0 && m.history.len() == 0 && m.spenders.len() == 0
     }
 }
