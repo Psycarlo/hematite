@@ -15,11 +15,16 @@ pub linear struct Store {
 
 const MANIFEST_MAGIC: str = "hematite index 1"
 
-/// Raw blocks are joined into files of up to this size.
-pub const BLOCK_FILE_BYTES: u64 = 1073741824
+/// Segments are merged up to this size. Bigger ones would make lookups a little faster, but a
+/// merge copies everything, and no new block is indexed while it runs.
+const MERGED_BYTES: u64 = 34359738368
+
+/// Raw blocks are joined into files of up to this size: every thread maps every file, and Linux
+/// allows a process 65,530 mappings.
+const BLOCK_FILE_BYTES: u64 = 4294967296
 
 /// Joining copies the blocks, so apart from small files it waits until this many go together.
-const JOINED_FILES: u64 = 4
+const JOINED_FILES: u64 = 8
 const SMALL_FILE_BYTES: u64 = 134217728
 
 /// Blocks this close to the tip stay in small segments, so that a reorganization is cheap.
@@ -169,7 +174,7 @@ fn Store.touch(mut st: Store, at: u64) {
 }
 
 /// Indexes `batch`, which must follow the tip.
-pub fn Store.append(mut st: Store, batch: Batch) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+pub fn Store.append(mut st: Store, batch: Batch) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     let file = st.take_id()
     let id = st.take_id()
     let table = build_segment(st.ix, batch, file)?
@@ -221,7 +226,7 @@ fn drop_files(mut cat: Catalog, gone: Vec<u32>) {
 }
 
 /// Which neighbours to merge next: the newest pair where the older one is at most twice the
-/// newer one. `None` when every pair is fine.
+/// newer one, and that isn't too big together. `None` when every pair is fine.
 fn merge_choice(all: Vec<SegmentRef>) -> Option<u64> {
     if all.len() < 2 { return .None }
     let last = all[all.len() - 1]
@@ -232,7 +237,8 @@ fn merge_choice(all: Vec<SegmentRef>) -> Option<u64> {
         let a = all[i]
         let b = all[i + 1]
         let deep = b.from + b.blocks + REORG_BLOCKS <= tip
-        if a.bytes <= 2 * b.bytes && (deep || a.bytes + b.bytes <= REORG_SEGMENT_BYTES) { return .Some(i) }
+        let most = if deep { MERGED_BYTES } else { REORG_SEGMENT_BYTES }
+        if a.bytes <= 2 * b.bytes && a.bytes + b.bytes <= most { return .Some(i) }
     }
     .None
 }

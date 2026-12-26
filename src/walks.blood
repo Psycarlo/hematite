@@ -1,0 +1,51 @@
+// What long script histories added up to when they were last read.
+//
+// Some addresses have millions of rows. Reading them takes a good part of a second, so it is not
+// done again for every request: the next one goes on from the block where the last one ended.
+namespace hematite
+
+/// A place in the chain: after `blocks` blocks, the last of which is `hash`.
+@derive(Copy)
+struct Mark { blocks: u32, hash: [u8; 32] }
+
+@derive(Copy)
+struct OpenOutput { tx: u32, vout: u32, value: u64 }
+
+/// By script hash. The coins are `None` for a script that had too many of them.
+pub struct Walks {
+    stats: std.SecureMap<Id, (Mark, Stats)>,
+    coins: std.SecureMap<Id, (Mark, Option<Vec<OpenOutput>>)>,
+}
+
+/// How many rows are worth remembering the result for.
+const LONG_WALK: u64 = 10000
+
+/// With more scripts than this, everything is forgotten.
+const WALKS_KEPT: u64 = 10000
+
+pub fn Walks.new() -> Walks needs { std.sys.Random } fails { std.sys.IoError } {
+    Walks { stats: std.SecureMap.new()?, coins: std.SecureMap.new()? }
+}
+
+fn Walks.keep_stats(mut w: Walks, script: Id, mark: Mark, s: Stats) {
+    if w.stats.len() >= WALKS_KEPT { w.stats.clear() }
+    w.stats.insert(script, (mark, s))
+}
+
+fn Walks.keep_coins(mut w: Walks, script: Id, mark: Mark, move coins: Option<Vec<OpenOutput>>) {
+    if w.coins.len() >= WALKS_KEPT { w.coins.clear() }
+    w.coins.insert(script, (mark, move coins))
+}
+
+fn Index.tip_mark(ix: Index) -> Mark {
+    let n = ix.height_count()
+    Mark { blocks: n, hash: ix.block(n - 1).hash }
+}
+
+/// The first transaction after `m`; `None` when `m` is not in this chain.
+fn Index.after(ix: Index, m: Mark) -> Option<u32> {
+    if m.blocks > ix.height_count() { return .None }
+    let b = ix.block(m.blocks - 1)
+    if b.hash != m.hash { return .None }
+    .Some(b.first_tx + b.txs)
+}

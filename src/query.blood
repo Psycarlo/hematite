@@ -407,7 +407,7 @@ fn history_order(a: HistoryTx, b: HistoryTx) -> std.Ordering {
 /// `after` on. An `after` that is not in the history gives none.
 pub fn Index.history_page(ix: Index, script_hash: [u8; 32], after: Option<[u8; 32]>, limit: u64) -> Vec<u32> {
     let out: Vec<u32> = []
-    let ranges = ix.history(script_hash)
+    let ranges = ix.history(script_hash, 0)
     if ranges.len() == 0 { return out }
     let hi = std.bytes.load_u64_be(script_hash, 0)
     let lo = std.bytes.load_u64_be(script_hash, 8)
@@ -477,9 +477,20 @@ pub fn Mempool.history_page(m: Mempool, script: Id, limit: u64) -> Vec<Id> {
 @derive(Copy)
 pub struct Stats { txs: u64, funded: u64, spent: u64, funded_sum: u64, spent_sum: u64 }
 
-pub fn Index.stats(ix: Index, script_hash: [u8; 32]) -> Stats {
+/// What the script's confirmed history adds up to.
+pub fn Index.stats(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32]) -> Stats {
+    let key = Id { raw: script_hash }
     let s = Stats { txs: 0, funded: 0, spent: 0, funded_sum: 0, spent_sum: 0 }
-    for r in ix.history(script_hash) {
+    let from_tx: u32 = 0
+    if live.with({ l => l.walks.stats.get_cloned(key) }) is .Some((mark, before)) {
+        if ix.after(mark) is .Some(tx) {
+            s = before
+            from_tx = tx
+        }
+    }
+    let rows: u64 = 0
+    for r in ix.history(script_hash, from_tx) {
+        rows = rows + r.to - r.from
         let last: Option<u32> = .None
         for i in r.from..r.to {
             let row = ix.history_row(r.segment, i)
@@ -494,6 +505,7 @@ pub fn Index.stats(ix: Index, script_hash: [u8; 32]) -> Stats {
             }
         }
     }
+    if rows >= LONG_WALK { live.with { mut l => l.walks.keep_stats(key, ix.tip_mark(), s) } }
     s
 }
 
@@ -520,14 +532,22 @@ pub fn push_stats(mut out: std.bytes.Bytes, s: Stats) {
 @derive(Copy)
 pub struct Utxo { prev: OutPoint, value: u64, height: Option<u32> }
 
-@derive(Copy)
-struct OpenOutput { tx: u32, vout: u32, value: u64 }
-
-/// The script's confirmed unspent outputs, oldest first. Refuses a script that had more than
-/// `limit` of them at any time.
-fn Index.utxos(ix: Index, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails { Refusal } {
+/// The outputs of the script that are unspent at the tip; `None` when there were more than `limit`
+/// of them at any time.
+fn Index.open_outputs(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Option<Vec<OpenOutput>> {
+    let key = Id { raw: script_hash }
     let coins: Map<u64, OpenOutput> = Map.new()
-    for r in ix.history(script_hash) {
+    let from_tx: u32 = 0
+    if live.with({ l => l.walks.coins.get_cloned(key) }) is .Some((mark, before)) {
+        if ix.after(mark) is .Some(tx) {
+            let .Some(all) = before else { return .None }
+            for c in all { coins.insert(spend_key(c.tx, c.vout), c) }
+            from_tx = tx
+        }
+    }
+    let rows: u64 = 0
+    for r in ix.history(script_hash, from_tx) {
+        rows = rows + r.to - r.from
         let at = r.from
         while at < r.to {
             // Within a block, every output counts before any spend, as in electrs.
@@ -538,7 +558,10 @@ fn Index.utxos(ix: Index, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails 
                 if row.tx >= b.first_tx + b.txs { break }
                 if !row.is_spend() {
                     coins.insert(spend_key(row.tx, row.index()), OpenOutput { tx: row.tx, vout: row.index(), value: row.value })
-                    if coins.len() > limit { fail bad_request("Too many history entries") }
+                    if coins.len() > limit {
+                        if rows >= LONG_WALK { live.with { mut l => l.walks.keep_coins(key, ix.tip_mark(), .None) } }
+                        return .None
+                    }
                 }
                 end = end + 1
             }
@@ -550,6 +573,21 @@ fn Index.utxos(ix: Index, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails 
         }
     }
     let left = coins.values_view().to_vec()
+    if rows >= LONG_WALK { live.with { mut l => l.walks.keep_coins(key, ix.tip_mark(), .Some(left.clone())) } }
+    .Some(left)
+}
+
+/// The mainnet blocks whose coinbase came again, byte for byte, in a later block while it was
+/// unspent. The later one took its place. BIP 30 has ruled that out ever since.
+const REPLACED_COINBASES: [u32; 2] = [91722, 91812]
+
+/// True when a later transaction has the same id.
+fn Index.is_replaced(ix: Index, tx: u32) -> bool { ix.find_tx(ix.txid(tx)) != .Some(tx) }
+
+/// The script's confirmed unspent outputs, oldest first. Refuses a script that had more than
+/// `limit` of them at any time.
+fn Index.utxos(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails { Refusal } {
+    let .Some(left) = ix.open_outputs(live, script_hash, limit) else { fail bad_request("Too many history entries") }
     left.sort_unstable_by { a, b =>
         let x = spend_key(a.tx, a.vout)
         let y = spend_key(b.tx, b.vout)
@@ -557,14 +595,16 @@ fn Index.utxos(ix: Index, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails 
     }
     let out: Vec<Utxo> = Vec.with_capacity(left.len())
     for c in left {
-        out.push(Utxo { prev: OutPoint { id: ix.txid(c.tx), vout: c.vout }, value: c.value, height: .Some(ix.height_of(c.tx)) })
+        let height = ix.height_of(c.tx)
+        if (height == REPLACED_COINBASES[0] || height == REPLACED_COINBASES[1]) && ix.is_replaced(c.tx) { continue }
+        out.push(Utxo { prev: OutPoint { id: ix.txid(c.tx), vout: c.vout }, value: c.value, height: .Some(height) })
     }
     out
 }
 
 /// The script's unspent outputs, the mempool taken into account.
 pub fn find_utxos(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails { Stale, Refusal } {
-    let confirmed = ix.utxos(script_hash, limit)?
+    let confirmed = ix.utxos(live, script_hash, limit)?
     live.with { l =>
         l.expect(ix)?
         let out: Vec<Utxo> = []

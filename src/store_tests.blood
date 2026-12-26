@@ -65,7 +65,7 @@ priv fn script_hash_of(byte: u8) -> [u8; 32] {
 /// Every history row of the script that repeats `byte`, as text.
 priv fn history_text(ix: Index, byte: u8) -> str {
     let out = std.bytes.Bytes.new()
-    for r in ix.history(script_hash_of(byte)) {
+    for r in ix.history(script_hash_of(byte), 0) {
         for i in r.from..r.to {
             let row = ix.history_row(r.segment, i)
             let kind = if row.is_spend() { "spend" } else { "fund" }
@@ -78,7 +78,7 @@ priv fn history_text(ix: Index, byte: u8) -> str {
 }
 
 /// Appends one block to the store as a segment of its own.
-priv fn add(mut st: Store, block: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+priv fn add(mut st: Store, block: Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     let batch = Batch.new(st.ix.height_count())
     batch.push(block)
     st.append(batch)?
@@ -150,7 +150,7 @@ priv fn check_small_chain(ix: Index, c: Chain) {
 }
 
 /// Makes an index of the first block; returns the number of its segment.
-priv fn first_segment(c: Chain) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+priv fn first_segment(c: Chain) -> u32 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     let st = open_store("/ix")?
     defer st.close()
     add(mut st, c.blocks[0])?
@@ -164,7 +164,7 @@ priv fn check_reopened(c: Chain) needs { std.sys.Fs } fails { std.sys.IoError, C
 }
 
 test "one block per segment, merged step by step, and reopened" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let st = open_store("/ix")?
         defer st.close()
@@ -184,7 +184,7 @@ test "one block per segment, merged step by step, and reopened" {
 }
 
 test "a whole chain in one batch" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let st = open_store("/ix")?
         defer st.close()
@@ -197,7 +197,7 @@ test "a whole chain in one batch" {
 }
 
 test "a reorganization takes blocks out and keeps their transactions" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let st = open_store("/ix")?
         defer st.close()
@@ -208,6 +208,9 @@ test "a reorganization takes blocks out and keeps their transactions" {
         assert st.ix.spender(5, 0) is .None
         let .Some(old) = st.ix.orphaned_tx(c.ids[7]) else { assert false; return }
         assert std.bytes.eq(old, c.raws[7])
+        let .Some(gone) = st.ix.orphaned_block(sha256d(c.blocks[3][0..80])) else { assert false; return }
+        assert std.bytes.eq(gone, c.blocks[3])
+        assert st.ix.orphaned_block(sha256d(c.blocks[2][0..80])) is .None
         // Another block takes its place, and the spent output is spent by another transaction.
         let other = make_tx([Coin { id: c.ids[5], vout: 0 }], [(78, 0x62)])
         let tip = st.ix.block(2).hash
@@ -222,8 +225,37 @@ test "a reorganization takes blocks out and keeps their transactions" {
     }
 }
 
+test "a coinbase that comes again replaces the first one" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let zero: [u8; 32] = [0; 32]
+        let same = make_coinbase(0, 50, 0x61)
+        let st = open_store("/ix")?
+        defer st.close()
+        let first = make_block(0, zero, [same.clone()])
+        let second = make_block(1, sha256d(first[0..80]), [make_coinbase(1, 50, 0x61)])
+        let third = make_block(2, sha256d(second[0..80]), [same.clone()])
+        for b in [first.clone(), second.clone(), third.clone()] { add(mut st, b)? }
+        assert st.ix.is_replaced(0) && !st.ix.is_replaced(1) && !st.ix.is_replaced(2)
+
+        // Without the later block the first one counts again.
+        st.pop_to(2)?
+        assert !st.ix.is_replaced(0) && !st.ix.is_replaced(1)
+
+        // All blocks in one segment, merged or built that way.
+        add(mut st, third)?
+        st.merge_run(0, st.cat.segments.len())?
+        assert st.cat.segments.len() == 1
+        assert st.ix.is_replaced(0) && !st.ix.is_replaced(1) && !st.ix.is_replaced(2)
+        st.pop_to(0)?
+        let batch = Batch.new(0)
+        for b in [first, second, third] { batch.push(b) }
+        st.append(batch)?
+        assert st.ix.is_replaced(0) && !st.ix.is_replaced(1) && !st.ix.is_replaced(2)
+    }
+}
+
 test "blocks that spend unknown outputs are refused and change nothing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let st = open_store("/ix")?
         defer st.close()
@@ -241,7 +273,7 @@ test "blocks that spend unknown outputs are refused and change nothing" {
 }
 
 test "a missing file makes the index refuse to open" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let id = first_segment(c)?
         std.sys.Fs.remove(segment_path("/ix", id))?
@@ -254,4 +286,112 @@ test "a missing file makes the index refuse to open" {
         }
         assert refused
     }
+}
+
+/// A table of `keys`, as the hash tables of a segment are.
+priv fn key_table(move keys: Vec<u64>) -> std.bytes.Bytes {
+    let sorted = keys
+    sorted.sort_unstable_by(compare_u64)
+    let out = std.bytes.Bytes.new()
+    for i in 0..sorted.len() {
+        out.push_u64_le(sorted[i])
+        out.push_u32_le(i.to_u32())
+    }
+    out
+}
+
+test "the search in a hash table finds what a plain one does" {
+    // Evenly spread, all at the low end, all at the high end, and many that are equal.
+    for kind in 0..4 {
+        for n in [0u64, 1, 2, 255, 256, 257, 300, 5000] {
+            let keys: Vec<u64> = []
+            for i in 0..n {
+                let h = std.crypto.sha256(std.bytes.of_str("$kind $i"))
+                let k = std.bytes.load_u64_le(h, 0)
+                keys.push(if kind == 0 { k } else if kind == 1 { k >> 40 } else if kind == 2 { k | 0xffffff0000000000 } else { (k & 3) << 62 })
+            }
+            let table = key_table(keys.clone())
+            let raw = table.view_of()
+            let wanted: Vec<u64> = [0, 1, 0x7fffffffffffffff, 0xfffffffffffffffe, 0xffffffffffffffff]
+            for i in 0..n {
+                if i % 7 > 0 { continue }
+                wanted.push(keys[i])
+                if keys[i] > 0 { wanted.push(keys[i] - 1) }
+                if keys[i] < 0xffffffffffffffff { wanted.push(keys[i] + 1) }
+            }
+            for k in wanted { assert hash_bound(raw, 0, n, k) == lower_bound(raw, 0, n, KEY_ROW, k) }
+        }
+    }
+}
+
+test "many outputs of old transactions spent in one batch" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let zero: [u8; 32] = [0; 32]
+        let st = open_store("/ix")?
+        defer st.close()
+        let first = make_coinbase(0, 9, 0x61)
+        // More transactions than one thread reads, with three outputs each.
+        let txs: Vec<Vec<u8>> = [first.clone()]
+        let id = sha256d(first)
+        for i in 0..200 {
+            let next = make_tx([Coin { id: id, vout: 0 }], [(1000 + i, 0x62), (2000 + i, 0x63), (3000 + i, 0x64)])
+            id = sha256d(next)
+            txs.push(next)
+        }
+        add(mut st, make_block(0, zero, txs))?
+        // The first output of each is spent by the next one. This spends the last ones, backwards,
+        // and then the ones in the middle.
+        let coins: Vec<Coin> = []
+        for i in 0..200 { coins.push(Coin { id: sha256d(txs[200 - i]), vout: 2 }) }
+        for i in 0..200 { coins.push(Coin { id: sha256d(txs[i + 1]), vout: 1 }) }
+        let spend = make_tx(coins, [(5, 0x65)])
+        let near = make_tx([Coin { id: sha256d(spend), vout: 0 }], [(4, 0x65)])
+        add(mut st, make_block(1, st.ix.block(0).hash, [make_coinbase(1, 9, 0x61), spend, near]))?
+        for i in 0..200 {
+            let tx = i.to_u32() + 1
+            let (a, b) = st.ix.spender(tx, 2) ?? (99, 999)
+            assert a == 202 && b == 199 - i.to_u32()
+            let (a, b) = st.ix.spender(tx, 1) ?? (99, 999)
+            assert a == 202 && b == 200 + i.to_u32()
+        }
+        let (a, b) = st.ix.spender(202, 0) ?? (99, 999)
+        assert a == 203 && b == 0
+        let spent: u64 = 0
+        let text = history_text(st.ix, 0x64)
+        for i in 0..200 {
+            if text.contains("spend 202:${199 - i} ${3000 + i} of ${i + 1}:2; ") { spent = spent + 1 }
+        }
+        assert spent == 200
+        // An output that a known transaction doesn't have.
+        let bad = make_tx([Coin { id: sha256d(txs[7]), vout: 0 }, Coin { id: sha256d(txs[9]), vout: 3 }], [(5, 0x65)])
+        let refused = try {
+            add(mut st, make_block(2, st.ix.block(1).hash, [make_coinbase(2, 9, 0x61), bad]))?
+            false
+        } catch {
+            MissingOutput { tx } => tx == 205,
+            _ => ?,
+        }
+        assert refused
+        assert st.ix.height_count() == 2
+    }
+}
+
+/// What is merged next when the segments have these sizes and 1,000 blocks each; 99 for nothing.
+priv fn choice_of(sizes: Vec<u64>) -> u64 {
+    let all: Vec<SegmentRef> = []
+    for i in 0..sizes.len() { all.push(SegmentRef { id: i.to_u32(), from: i.to_u32() * 1000, blocks: 1000, bytes: sizes[i] }) }
+    merge_choice(all) ?? 99
+}
+
+test "what is merged next" {
+    let gib: u64 = 1073741824
+    // The last segment is near the tip and stays small.
+    assert choice_of([gib, gib, 1000]) == 0
+    assert choice_of([gib, gib]) == 99
+    assert choice_of([1000, 1000]) == 0
+    assert choice_of([5 * gib, 2 * gib, 1000]) == 99
+    // The biggest ones are left alone.
+    assert choice_of([20 * gib, 20 * gib, 1000]) == 99
+    assert choice_of([20 * gib, 12 * gib, 1000]) == 0
+    assert choice_of([20 * gib, 20 * gib, 12 * gib, 1000]) == 1
 }

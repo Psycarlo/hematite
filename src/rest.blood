@@ -255,8 +255,11 @@ fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> fails { Refusal, Tr
     }
     // This number is read before the block is looked up.
     let nth: u64 = if what == "txid" { parse_number(p[3], ANY) ?? fail bad_request("Invalid number") } else { 0 }
+    // Like electrs, these are also there for a block that is not in the chain any more.
+    if at is .None && what == "raw" {
+        return .Some(raw_reply(w.ix.orphaned_block(hash) ?? fail not_there("Block not found"), TTL_LONG))
+    }
     if at is .None && (what == "txids" || what == "txid") {
-        // Like electrs, also for a block that is not in the chain any more.
         let .Some(ids) = w.ix.orphaned_txids(hash) else { fail not_there("Block not found") }
         if what == "txid" {
             if nth >= ids.len() { fail not_there("tx index out of range") }
@@ -332,7 +335,7 @@ fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Opti
     let key = script_key(p[0], p[1], w.site.net)?
     let out = std.bytes.Bytes.new()
     if n == 2 {
-        let confirmed = w.ix.stats(key)
+        let confirmed = w.ix.stats(live, key)
         let waiting = live.with { l =>
             l.expect(w.ix)?
             l.pool.stats(Id { raw: key })

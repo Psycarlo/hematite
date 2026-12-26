@@ -175,7 +175,7 @@ fn loose_history(ix: Index, live: std.sync.Mutex<Live>, script: [u8; 32], limit:
 /// more than `limit` of them.
 fn script_history(ix: Index, live: std.sync.Mutex<Live>, script: [u8; 32], limit: u64) -> Vec<HistoryLine> fails { Stale, Fault } {
     let out: Vec<HistoryLine> = []
-    for r in ix.history(script) {
+    for r in ix.history(script, 0) {
         let last: Option<u32> = .None
         for i in r.from..r.to {
             let tx = ix.history_row(r.segment, i).tx
@@ -486,7 +486,7 @@ fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worke
         push_history(mut out, loose_history(w.ix, live, c.hash()?, w.site.history_limit)?)
     } else if m == "blockchain.scripthash.get_balance" {
         let script = c.hash()?
-        let chain = w.ix.stats(script)
+        let chain = w.ix.stats(live, script)
         let pool = live.with { l =>
             l.expect(w.ix)?
             l.pool.stats(Id { raw: script })

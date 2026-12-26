@@ -40,8 +40,10 @@ fn wait_for_bitcoind(mut r: Rpc, net: Network) needs { std.sys.Fs, std.sys.Net, 
 /// Brings the index and the mempool up to date once. False when bitcoind can't be asked.
 /// Anything wrong with the index itself is a failure: the next start picks up from what is
 /// safely on disk.
-fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     try {
+        // What the last round left to merge, unless some of a reorganization is still missing.
+        if live.with({ l => l.cat.version == st.cat.version }) { merge_all(mut st, live)? }
         // Until both are from the same moment.
         loop {
             while catch_up(mut st, mut r, live)? {}

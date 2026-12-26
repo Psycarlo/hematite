@@ -244,7 +244,7 @@ fn Index.file_bytes(ix: Index, id: u32) -> [u8] {
 fn Segment.find_block(s: Segment, hash: [u8; 32]) -> Option<u32> {
     let raw = s.table.view_of()
     let key = hash_key(hash)
-    let i = lower_bound(raw, s.layout.block_index_at, s.layout.blocks.to_u64(), KEY_ROW, key)
+    let i = hash_bound(raw, s.layout.block_index_at, s.layout.blocks.to_u64(), key)
     while i < s.layout.blocks.to_u64() {
         let at = s.layout.block_index_at + i * KEY_ROW
         if std.bytes.load_u64_le(raw, at) != key { return .None }
@@ -266,22 +266,24 @@ pub fn Index.find_block(ix: Index, hash: [u8; 32]) -> Option<u32> {
     .None
 }
 
-/// The number of the transaction `id` in this segment; the later one when two share the id.
-fn Segment.find_tx(s: Segment, id: [u8; 32]) -> Option<u32> {
-    let raw = s.table.view_of()
+/// The number of the transaction `id` in the segment file `raw`; the later one when two share
+/// the id.
+pub fn find_tx_in(raw: [u8], l: Layout, id: [u8]) -> Option<u32> {
     let key = hash_key(id)
-    let i = lower_bound(raw, s.layout.tx_index_at, s.layout.txs.to_u64(), KEY_ROW, key)
+    let i = hash_bound(raw, l.tx_index_at, l.txs.to_u64(), key)
     let found: Option<u32> = .None
-    while i < s.layout.txs.to_u64() {
-        let at = s.layout.tx_index_at + i * KEY_ROW
+    while i < l.txs.to_u64() {
+        let at = l.tx_index_at + i * KEY_ROW
         if std.bytes.load_u64_le(raw, at) != key { break }
         let tx = std.bytes.load_u32_le(raw, at + 8)
-        let row = s.layout.txids_at + (tx - s.layout.first_tx).to_u64() * TXID_ROW
+        let row = l.txids_at + (tx - l.first_tx).to_u64() * TXID_ROW
         if std.bytes.eq(raw[row..row + 32], id) { found = .Some(tx) }
         i = i + 1
     }
     found
 }
+
+fn Segment.find_tx(s: Segment, id: [u8; 32]) -> Option<u32> { find_tx_in(s.table.view_of(), s.layout, id) }
 
 pub fn Index.find_tx(ix: Index, id: [u8; 32]) -> Option<u32> {
     let i = ix.segments.len()
@@ -343,6 +345,16 @@ pub fn Index.orphaned_tx(ix: Index, id: [u8; 32]) -> Option<[u8]> {
     .None
 }
 
+/// The raw bytes of a block that a reorganization took out of the chain.
+pub fn Index.orphaned_block(ix: Index, hash: [u8; 32]) -> Option<[u8]> {
+    for i in 0..ix.orphans.len() {
+        let .Some(h) = ix.orphans[i].find_block(hash) else { continue }
+        let b = load_block_row(ix.orphans[i].table.view_of(), ix.orphans[i].block_at(h))
+        return .Some(ix.file_bytes(b.file)[b.at..b.at + b.size.to_u64()])
+    }
+    .None
+}
+
 /// The txids of a block that a reorganization took out of the chain.
 pub fn Index.orphaned_txids(ix: Index, hash: [u8; 32]) -> Option<Vec<[u8; 32]>> {
     for i in 0..ix.orphans.len() {
@@ -380,15 +392,16 @@ pub fn Index.spender(ix: Index, tx: u32, vout: u32) -> Option<(u32, u32)> {
 @derive(Copy)
 pub struct HistoryRange { segment: u64, from: u64, to: u64 }
 
-/// Every history row of the script hash, oldest segment first.
-pub fn Index.history(ix: Index, script_hash: [u8; 32]) -> Vec<HistoryRange> {
+/// The history rows of the script hash from transaction number `from_tx` on, oldest segment first.
+pub fn Index.history(ix: Index, script_hash: [u8; 32], from_tx: u32) -> Vec<HistoryRange> {
     let hi = std.bytes.load_u64_be(script_hash, 0)
     let lo = std.bytes.load_u64_be(script_hash, 8)
     let out: Vec<HistoryRange> = []
     for i in 0..ix.segments.len() {
         let raw = ix.segments[i].table.view_of()
         let l = ix.segments[i].layout
-        let from = history_bound(raw, l, hi, lo, 0)
+        if l.first_tx + l.txs <= from_tx { continue }
+        let from = history_bound(raw, l, hi, lo, from_tx)
         let to = history_bound(raw, l, hi, lo, 0xffffffff)
         if to > from { out.push(HistoryRange { segment: i, from: from, to: to }) }
     }

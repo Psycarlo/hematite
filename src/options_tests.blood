@@ -35,7 +35,7 @@ test "mistakes are named" {
     assert options_text(["--http-addr", "x"]) == "wrong: --http-addr needs an address like 127.0.0.1:3000, not \"x\""
     assert options_text(["--network", "moon"]) == "wrong: unknown network \"moon\""
     assert options_text(["--utxos-limit", "-1"]) == "wrong: --utxos-limit needs a number, not \"-1\""
-    assert options_text(["--http-threads", "0"]) == "wrong: --http-threads must be 1 to 256"
+    assert options_text(["--http-threads", "0"]) == "wrong: --http-threads must be 1 to 64"
     assert options_text(["now"]) == "wrong: unexpected argument \"now\""
 }
 

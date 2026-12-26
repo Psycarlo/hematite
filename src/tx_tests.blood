@@ -50,3 +50,21 @@ test "difficulty is relative to the easiest target" {
     assert difficulty(0x1d00ffff) == 1.0
     assert difficulty(0x207fffff) == 4.6565423739069247e-10
 }
+
+test "outputs found one after the other" {
+    for text in [GENESIS_TX, BIP143_TX] {
+        let raw = bytes_of(text)
+        let at: u64 = 0
+        let tx = take_tx(raw, mut at)?
+        let w = walk_outputs(raw)?
+        for i in 0..tx.outputs.len() {
+            let .Some(o) = w.output(raw, i.to_u32())? else { assert false; return }
+            assert o.value == tx.outputs[i].value
+            assert std.bytes.eq(cut(raw, o.script), cut(raw, tx.outputs[i].script))
+        }
+        // One that was passed, and one that the transaction doesn't have.
+        assert w.output(raw, 0)? is .None
+        assert w.output(raw, tx.outputs.len().to_u32())? is .None
+        assert output_at(raw, tx.outputs.len().to_u32()) is .None
+    }
+}

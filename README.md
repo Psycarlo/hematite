@@ -8,7 +8,7 @@
 Hematite reads blocks from Bitcoin Core, keeps its own index and serves wallets and explorers over the [Esplora REST API](https://github.com/Blockstream/esplora/blob/master/API.md) and the Electrum protocol. It is a single program written in [Blood](https://github.com/anomalyco/blood), with no other dependencies and no database.
 
 > [!WARNING]
-> This is an experiment. Blood is pre-alpha, and Hematite has only run on regtest, not on mainnet. Don't use it with real money.
+> This is an experiment. Blood is pre-alpha, and Hematite has only been tested on regtest and on the first 200,000 mainnet blocks, not on the full chain. Don't use it with real money.
 
 ## Getting started
 
@@ -16,6 +16,7 @@ Hematite reads blocks from Bitcoin Core, keeps its own index and serves wallets 
 
 - [Blood](https://github.com/anomalyco/blood) 0.0.23
 - [Bitcoin Core](https://bitcoincore.org), not pruned (`txindex` is not needed)
+- For mainnet, about 1.2 TB of fast disk on top of Bitcoin Core's own data. This is an estimate, because Hematite keeps its own copy of the blocks and has not indexed the full chain yet.
 
 ### 1. Build
 
@@ -53,25 +54,25 @@ Compared with [Blockstream's electrs](https://github.com/Blockstream/electrs) (`
 
 | | electrs | Hematite |
 | --- | ---: | ---: |
-| Time to build the index | 73.7 s | **29.1 s** |
-| CPU time to build the index | 139 s | **10.8 s** |
-| Peak memory while building | 3,349 MB | **1,371 MB** |
-| Index on disk | 2,537 MB | **1,462 MB** |
-| Memory with 1,800 Electrum clients | 885 MB | **26 MB** |
-| New block reaches all 1,800 clients | 124 ms | **38 ms** |
+| Time to build the index | 55.3 s | **17.2 s** |
+| CPU time to build the index | 109 s | **7.6 s** |
+| Peak memory while building | 6,872 MB | **2,038 MB** |
+| Index on disk | 2,542 MB | **1,458 MB** |
+| Memory with 1,800 Electrum clients | 882 MB | **25 MB** |
+| New block reaches all 1,800 clients | 84 ms | **24 ms** |
 
 | Requests per second | electrs | Hematite | |
 | --- | ---: | ---: | ---: |
-| Transaction | 82,000 | **167,000** | 2.0× |
-| Merkle proof | 6,640 | **16,700** | 2.5× |
-| Address | 147,000 | **190,000** | 1.3× |
-| Address transactions | 49,600 | **97,300** | 2.0× |
-| Busy address | **173,000** | 106,000 | 0.6× |
-| Electrum history | 142,000 | **166,000** | 1.2× |
-| Electrum balance | 141,000 | **181,000** | 1.3× |
-| Electrum balance, busy script | **172,000** | 83,800 | 0.5× |
+| Transaction | 121,000 | **202,000** | 1.7× |
+| Merkle proof | 7,460 | **21,000** | 2.8× |
+| Address | 179,000 | **213,000** | 1.2× |
+| Address transactions | 68,900 | **136,000** | 2.0× |
+| Busy address | **204,000** | 166,000 | 0.8× |
+| Electrum history | 165,000 | **219,000** | 1.3× |
+| Electrum balance | 168,000 | **218,000** | 1.3× |
+| Electrum balance, busy script | **182,000** | 169,000 | 0.9× |
 
-electrs wins on busy addresses because it stores their totals after the first request. Hematite adds them up each time.
+electrs wins on busy addresses because it stores their totals after the first request. Hematite only does that above 10,000 entries.
 
 <details>
 <summary>All requests and how this was measured</summary>
@@ -80,35 +81,44 @@ electrs wins on busy addresses because it stores their totals after the first re
 
 | Requests per second | electrs | Hematite | |
 | --- | ---: | ---: | ---: |
-| REST: transaction | 82,000 | 167,000 | 2.0× |
-| REST: merkle proof | 6,640 | 16,700 | 2.5× |
-| REST: address | 147,000 | 190,000 | 1.3× |
-| REST: address transactions | 49,600 | 97,300 | 2.0× |
-| REST: address UTXOs | 155,000 | 177,000 | 1.1× |
-| REST: busy address | 173,000 | 106,000 | 0.6× |
-| REST: busy address transactions | 6,220 | 15,200 | 2.5× |
-| REST: busy address UTXOs | 24,800 | 23,500 | 0.9× |
-| REST: block transactions | 7,420 | 15,800 | 2.1× |
-| REST: tip height | 197,000 | 212,000 | 1.1× |
-| Electrum: transaction | 144,000 | 162,000 | 1.1× |
-| Electrum: merkle proof | 5,820 | 14,800 | 2.5× |
-| Electrum: balance | 141,000 | 181,000 | 1.3× |
-| Electrum: history | 142,000 | 166,000 | 1.2× |
-| Electrum: history, hundreds of entries | 14,200 | 38,600 | 2.7× |
-| Electrum: unspent, hundreds of entries | 70,400 | 51,400 | 0.7× |
-| Electrum: balance, busy script | 172,000 | 83,800 | 0.5× |
+| REST: transaction | 121,000 | 202,000 | 1.7× |
+| REST: merkle proof | 7,460 | 21,000 | 2.8× |
+| REST: address | 179,000 | 213,000 | 1.2× |
+| REST: address transactions | 68,900 | 136,000 | 2.0× |
+| REST: address UTXOs | 185,000 | 212,000 | 1.1× |
+| REST: busy address | 204,000 | 166,000 | 0.8× |
+| REST: busy address transactions | 7,930 | 19,700 | 2.5× |
+| REST: busy address UTXOs | 36,300 | 29,800 | 0.8× |
+| REST: block transactions | 10,300 | 26,200 | 2.5× |
+| REST: tip height | 218,000 | 226,000 | 1.0× |
+| Electrum: transaction | 183,000 | 218,000 | 1.2× |
+| Electrum: merkle proof | 7,500 | 20,600 | 2.8× |
+| Electrum: balance | 168,000 | 218,000 | 1.3× |
+| Electrum: history | 165,000 | 219,000 | 1.3× |
+| Electrum: history, hundreds of entries | 16,900 | 53,800 | 3.2× |
+| Electrum: unspent, hundreds of entries | 83,800 | 75,800 | 0.9× |
+| Electrum: balance, busy script | 182,000 | 169,000 | 0.9× |
 
-- **Machine:** Apple M4, 10 cores, 16 GB, macOS. One server at a time, with other programs running.
+- **Machine:** Apple M4, 10 cores, 16 GB, macOS. One server under test at a time, with nothing else heavy running.
 - **Chain:** generated regtest chain of 1,500 blocks and 2.9 million transactions, 672 MB. It fits in memory, so mainnet with a cold disk will look different.
 - **Index:** median of 3 runs. Hematite briefly needs up to twice the final disk space.
-- **Clients:** each subscribed to headers and 20 scripts, with empty blocks. Median of 2 to 4 runs.
-- **Requests:** 32 connections, warm, median of 4 runs of one second. Differences of 10 to 20% are noise.
+- **Clients:** each subscribed to headers and 20 scripts, with empty blocks. Median of 3 runs.
+- **Requests:** 32 connections, warm, median of 4 to 6 runs of one second. Differences of 10% are noise.
 
 </details>
 
 ## Compatibility
 
-Checked against electrs on two regtest chains: 16 of 138,044 answers differed, all for known reasons. What to expect:
+Checked against electrs, not counting the order of lists. Every difference has a known reason.
+
+| Chain | Answers compared | Different |
+| --- | ---: | ---: |
+| Two regtest chains | 138,044 | 16 |
+| Mainnet, blocks 0 to 200,246 | 25,467 | 40 |
+
+On mainnet, all 40 are about two coinbases: the genesis one, which electrs doesn't serve in the light mode used here, and one that was mined twice, where Hematite names the later block, as Bitcoin Core does. The mainnet index was killed four times while it was being built.
+
+What to expect:
 
 - Mempool transactions are listed in the order they arrived.
 - Electrum histories follow the order the protocol asks for, so status hashes can differ from electrs.

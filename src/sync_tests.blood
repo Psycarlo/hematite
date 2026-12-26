@@ -96,7 +96,7 @@ priv fn shown_blocks(live: std.sync.Mutex<Live>) -> u32 {
 }
 
 /// The message or code of bitcoind's refusal, or "ok".
-priv fn follow_text(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+priv fn follow_text(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     try {
         while catch_up(mut st, mut r, live)? {}
         "ok"
@@ -108,7 +108,7 @@ priv fn follow_text(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> st
 }
 
 /// What each step gave: the text of `follow_text`, the blocks shown, the blocks kept.
-priv fn follow_story(addr: std.sys.SocketAddr, state: std.sync.Mutex<FakeNode>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+priv fn follow_story(addr: std.sys.SocketAddr, state: std.sync.Mutex<FakeNode>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     let r = Rpc.new(addr, .Given { text: "a:b" })
     defer { r.disconnect() }
     let st = open_store("/ix")?

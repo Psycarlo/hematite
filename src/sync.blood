@@ -5,6 +5,7 @@ namespace hematite
 pub struct Live {
     cat: Catalog,
     pool: Mempool,
+    walks: Walks,
     fees: Vec<FeeEstimate>,
     /// When `fees` was fetched, in nanoseconds; 0 for never.
     fees_at: u64,
@@ -31,7 +32,7 @@ const FETCH_TXS: u64 = 250
 const OUT_OF_RANGE: i64 = -8
 
 pub fn Live.new(cat: Catalog) -> Live needs { std.sys.Random } fails { std.sys.IoError } {
-    Live { cat: cat.clone_of(), pool: Mempool.new()?, fees: [], fees_at: 0, relay_fee: 1.0 }
+    Live { cat: cat.clone_of(), pool: Mempool.new()?, walks: Walks.new()?, fees: [], fees_at: 0, relay_fee: 1.0 }
 }
 
 fn bad_answer() -> RpcError { RpcError.Down { message: "bitcoind's answer has an unexpected form" } }
@@ -123,6 +124,12 @@ fn publish(mut st: Store, live: std.sync.Mutex<Live>, from_tx: u32) needs { std.
     st.sweep()
 }
 
+/// Merges segments for as long as there are some to merge. Each result is published at once, so
+/// that the files it replaces don't pile up.
+pub fn merge_all(mut st: Store, live: std.sync.Mutex<Live>) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    while st.merge_step()? { publish(mut st, live, st.ix.tx_count()) }
+}
+
 /// How many of the index's blocks are in bitcoind's best chain, which has `count` blocks.
 fn common_blocks(st: Store, mut r: Rpc, count: u32) -> u32 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { RpcError } {
     let n = st.ix.height_count()
@@ -140,7 +147,7 @@ fn common_blocks(st: Store, mut r: Rpc, count: u32) -> u32 needs { std.sys.Fs, s
 }
 
 /// Brings the index to bitcoind's best chain, and publishes it. False when it was there already.
-pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { RpcError, std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { RpcError, std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     let have = st.ix.height_count()
     let best = r.call("getbestblockhash", "[]")?
     let best_hash = rpc_hash(rpc_result(std.json.Cursor.new(best.view_of()))?)?
@@ -187,12 +194,13 @@ pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> bool n
         }
         if batch.blocks.len() > 0 {
             st.append(batch)?
-            while st.merge_step()? {}
             // Half of a reorganization is never shown. A chain that stays shorter is shown by the
             // next round.
             if st.ix.height_count() >= have {
                 publish(mut st, live, from_tx)
                 from_tx = st.ix.tx_count()
+                // Near the tip that can wait until everyone has the new block.
+                if deep { merge_all(mut st, live)? }
             }
         }
         // The next round finds out what changed.

@@ -21,7 +21,7 @@ priv fn name_of(id: [u8; 32]) -> str { hash_text(id) }
 priv fn script_path(byte: u8) -> str { "/scripthash/${hex_text(script_hash_of(byte))}" }
 
 test "replies about the chain" {
-    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs } {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let st = open_store("/ix")?
         defer st.close()
@@ -55,7 +55,7 @@ test "replies about the chain" {
 }
 
 test "a worker moves to the published chain" {
-    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs } {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let st = open_store("/ix")?
         defer st.close()
@@ -77,7 +77,7 @@ test "a worker moves to the published chain" {
 }
 
 test "replies about the mempool" {
-    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs } {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let st = open_store("/ix")?
         defer st.close()
@@ -122,7 +122,7 @@ test "replies about the mempool" {
 }
 
 test "packages that are not a list of strings" {
-    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs } {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let st = open_store("/ix")?
         defer st.close()
         add(mut st, small_chain().blocks[0])?
@@ -146,7 +146,7 @@ test "packages that are not a list of strings" {
 }
 
 test "a broadcast without bitcoind says so" {
-    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs } {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let st = open_store("/ix")?
         defer st.close()

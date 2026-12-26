@@ -181,27 +181,46 @@ pub fn difficulty(bits: u32) -> f64 {
     diff
 }
 
-/// Output `vout` of the serialized transaction `raw`, found without parsing the rest.
-pub fn output_at(raw: [u8], vout: u32) -> Option<TxOut> {
-    let at: u64 = 4
-    try {
-        if raw.len > 6 && raw[4] == 0 && raw[5] == 1 { at = 6 }
-        let n_in = take_size(raw, mut at)?
-        for _ in 0..n_in {
-            let _ = take_span(raw, mut at, 36)?
-            let len = take_size(raw, mut at)?
-            let _ = take_span(raw, mut at, len)?
-            let _ = take_span(raw, mut at, 4)?
-        }
-        let n_out = take_size(raw, mut at)?
-        if vout.to_u64() >= n_out { return .None }
-        for _ in 0..vout {
-            let _ = take_span(raw, mut at, 8)?
-            let len = take_size(raw, mut at)?
-            let _ = take_span(raw, mut at, len)?
-        }
-        let value = take_u64(raw, mut at)?
+/// A walk over the outputs of a serialized transaction that doesn't parse the rest: the output
+/// `next` of `count` is at `at`.
+@derive(Copy)
+struct OutputWalk { at: u64, next: u64, count: u64 }
+
+fn walk_outputs(raw: [u8]) -> OutputWalk fails { Truncated } {
+    let at: u64 = if raw.len > 6 && raw[4] == 0 && raw[5] == 1 { 6 } else { 4 }
+    let n_in = take_size(raw, mut at)?
+    for _ in 0..n_in {
+        let _ = take_span(raw, mut at, 36)?
         let len = take_size(raw, mut at)?
-        .Some(TxOut { value: value, script: take_span(raw, mut at, len)? })
+        let _ = take_span(raw, mut at, len)?
+        let _ = take_span(raw, mut at, 4)?
+    }
+    let count = take_size(raw, mut at)?
+    OutputWalk { at: at, next: 0, count: count }
+}
+
+/// Output `vout`, which must come after the ones that were asked for before.
+fn OutputWalk.output(mut w: OutputWalk, raw: [u8], vout: u32) -> Option<TxOut> fails { Truncated } {
+    let n = vout.to_u64()
+    if n < w.next || n >= w.count { return .None }
+    let at = w.at
+    for _ in w.next..n {
+        let _ = take_span(raw, mut at, 8)?
+        let len = take_size(raw, mut at)?
+        let _ = take_span(raw, mut at, len)?
+    }
+    let value = take_u64(raw, mut at)?
+    let len = take_size(raw, mut at)?
+    let script = take_span(raw, mut at, len)?
+    w.at = at
+    w.next = n + 1
+    .Some(TxOut { value: value, script: script })
+}
+
+/// Output `vout` of the serialized transaction `raw`.
+pub fn output_at(raw: [u8], vout: u32) -> Option<TxOut> {
+    try {
+        let w = walk_outputs(raw)?
+        w.output(raw, vout)?
     } catch { Truncated { .. } => .None }
 }

@@ -197,15 +197,47 @@ pub fn load_history_row(raw: [u8], at: u64) -> HistoryRow {
 /// Spends sort by this: the spent transaction's number, then the output.
 pub fn spend_key(tx: u32, vout: u32) -> u64 { (tx.to_u64() << 32) | vout.to_u64() }
 
-/// The first of `count` rows whose leading u64 is at least `key`.
-pub fn lower_bound(raw: [u8], at: u64, count: u64, stride: u64, key: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = count
+/// The first of the rows `from..to` whose leading u64 is at least `key`, or `to`.
+fn bound_between(raw: [u8], at: u64, stride: u64, from: u64, to: u64, key: u64) -> u64 {
+    let lo = from
+    let hi = to
     while lo < hi {
         let mid = (lo + hi) / 2
         if std.bytes.load_u64_le(raw, at + mid * stride) < key { lo = mid + 1 } else { hi = mid }
     }
     lo
+}
+
+/// The first of `count` rows whose leading u64 is at least `key`.
+pub fn lower_bound(raw: [u8], at: u64, count: u64, stride: u64, key: u64) -> u64 {
+    bound_between(raw, at, stride, 0, count, key)
+}
+
+/// `lower_bound` for a table of hashes, which has fewer than 2^32 rows.
+///
+/// Hashes are spread evenly, so the search starts where `key` should be and widens from there.
+/// When the table is not in memory, that reads two or three pages from disk instead of ten.
+pub fn hash_bound(raw: [u8], at: u64, count: u64, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = count
+    let step: u64 = 256
+    let guess = ((key >> 32) * count) >> 32
+    if guess < count && std.bytes.load_u64_le(raw, at + guess * KEY_ROW) < key {
+        lo = guess + 1
+        while lo + step < count && std.bytes.load_u64_le(raw, at + (lo + step) * KEY_ROW) < key {
+            lo = lo + step + 1
+            step = step * 2
+        }
+        if lo + step < count { hi = lo + step }
+    } else {
+        hi = guess
+        while hi > step && std.bytes.load_u64_le(raw, at + (hi - step) * KEY_ROW) >= key {
+            hi = hi - step
+            step = step * 2
+        }
+        if hi > step { lo = hi - step }
+    }
+    bound_between(raw, at, KEY_ROW, lo, hi, key)
 }
 
 /// The first history row at or after (`hi_key`, `lo_key`, `tx`).

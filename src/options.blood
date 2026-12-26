@@ -132,7 +132,7 @@ pub fn parse_options(args: Vec<str>, home: str) -> Options fails { BadOption } {
     let folder = net.folder()
     let below = if folder == "" { "" } else { "/$folder" }
     let threads = parse_amount("--http-threads", given.lookup("--http-threads") ?? "4")?
-    if threads == 0 || threads > 256 { fail BadOption.Wrong { message: "--http-threads must be 1 to 256" } }
+    if threads == 0 || threads > 64 { fail BadOption.Wrong { message: "--http-threads must be 1 to 64" } }
     Options {
         net: net,
         db_dir: "${given.lookup("--db-dir") ?? "./db"}/${net_name}",
