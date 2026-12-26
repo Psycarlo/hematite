@@ -1,0 +1,8 @@
+namespace hematite
+
+test "connections leave files for the index" {
+    assert conns_per_thread(65536, 4) == (MAX_CONNS, 11008)
+    assert conns_per_thread(10240, 4) == (1024, 1024)
+    assert conns_per_thread(256, 4) == (14, 14)
+    assert conns_per_thread(0, 4) == (1, 1)
+}

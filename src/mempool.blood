@@ -1,0 +1,268 @@
+// The unconfirmed transactions, with everything needed to answer for them.
+namespace hematite
+
+/// A txid or a script hash as a map key. The maps are keyed with a random secret, since anyone
+/// can choose what goes into the mempool.
+@derive(Copy, Eq)
+pub struct Id { raw: [u8; 32] }
+
+impl std.SipHash for Id {
+    fn sip_hash(x: Id, key: std.crypto.SipKey) -> u64 {
+        let b: [u8] = x.raw
+        b.sip_hash(key)
+    }
+}
+
+/// An output of a transaction, as a map key.
+@derive(Copy, Eq)
+pub struct OutPoint { id: [u8; 32], vout: u32 }
+
+impl std.SipHash for OutPoint {
+    fn sip_hash(x: OutPoint, key: std.crypto.SipKey) -> u64 {
+        let b: [u8] = x.id
+        b.sip_hash(key) ^ (x.vout.to_u64() * 0x9e3779b1)
+    }
+}
+
+/// An output that an input spends.
+pub struct Prevout { value: u64, script: Vec<u8> }
+
+pub struct MemTx {
+    id: Id,
+    raw: Vec<u8>,
+    /// What each input spends, in order.
+    prevouts: Vec<Prevout>,
+    fee: u64,
+    weight: u64,
+}
+
+/// One change to a script's history by an unconfirmed transaction.
+@derive(Copy)
+pub struct MemRow {
+    id: Id,
+    spend: bool,
+    /// The output's number, or the input's.
+    index: u32,
+    value: u64,
+    /// For an input: the output it spends.
+    prev: OutPoint,
+}
+
+/// A line of `/mempool/recent`.
+@derive(Copy)
+pub struct Recent { id: Id, fee: u64, vsize: u64, value: u64 }
+
+@derive(Copy)
+pub struct Spender { id: Id, index: u32 }
+
+/// Fee rates and sizes, from the highest rate down.
+@derive(Copy)
+pub struct FeeBin { rate: f64, vsize: u64 }
+
+pub struct Mempool {
+    txs: std.SecureMap<Id, Entry>,
+    history: std.SecureMap<Id, Vec<MemRow>>,
+    spenders: std.SecureMap<OutPoint, Spender>,
+    /// The latest arrivals, oldest first. They stay listed after they leave the mempool.
+    recent: Vec<Recent>,
+    /// How many transactions have ever been added.
+    seq: u64,
+    /// The totals as they were last computed, and when.
+    count: u64,
+    vsize: u64,
+    total_fee: u64,
+    bins: Vec<FeeBin>,
+    bins_at: u64,
+    /// Whether the transactions changed since then.
+    changed: bool,
+    /// The scripts whose history changed, in the mempool or in the chain.
+    touched: Touched,
+}
+
+pub struct Entry { tx: MemTx, seq: u64 }
+
+const RECENT_KEPT: u64 = 10
+
+/// Totals are computed again when they are this old.
+const TOTALS_NS: u64 = 10000000000
+
+/// A mempool with at most this many transactions always has exact totals.
+const SMALL_POOL: u64 = 5000
+
+/// A fee bin closes once it holds this many virtual bytes.
+const BIN_VSIZE: u64 = 50000
+
+pub fn Mempool.new() -> Mempool needs { std.sys.Random } fails { std.sys.IoError } {
+    Mempool {
+        txs: std.SecureMap.new()?,
+        history: std.SecureMap.new()?,
+        spenders: std.SecureMap.new()?,
+        recent: [],
+        seq: 0,
+        count: 0,
+        vsize: 0,
+        total_fee: 0,
+        bins: [FeeBin { rate: 0.0, vsize: 0 }],
+        bins_at: 0,
+        changed: false,
+        touched: Touched.new(),
+    }
+}
+
+pub fn MemTx.vsize(t: MemTx) -> u64 { (t.weight + 3) / 4 }
+
+fn Mempool.push_row(mut m: Mempool, script: [u8], row: MemRow) {
+    let key = Id { raw: std.crypto.sha256(script) }
+    m.touched.add(Short.of(key.raw))
+    let rows: Vec<MemRow> = m.history.remove(key) ?? []
+    rows.push(row)
+    m.history.insert(key, move rows)
+}
+
+fn Mempool.drop_rows(mut m: Mempool, script: [u8], id: Id) {
+    let key = Id { raw: std.crypto.sha256(script) }
+    let .Some(rows) = m.history.remove(key) else { return }
+    m.touched.add(Short.of(key.raw))
+    let rest: Vec<MemRow> = []
+    for i in 0..rows.len() {
+        if rows[i].id != id { rest.push(rows[i]) }
+    }
+    if rest.len() > 0 { m.history.insert(key, move rest) }
+}
+
+/// Notes the scripts of what spends from the transaction `id`, which has `outputs` outputs and just
+/// came or went: having an unconfirmed parent is a part of their history.
+fn Mempool.touch_children(mut m: Mempool, id: Id, outputs: u64) {
+    let keys: Vec<Short> = []
+    let last = id
+    for i in 0..outputs {
+        let .Some(s) = m.spenders.get_cloned(OutPoint { id: id.raw, vout: i.to_u32() }) else { continue }
+        if s.id == last { continue }
+        last = s.id
+        let .Some(e) = m.txs.get_view(s.id) else { continue }
+        for k in 0..e.tx.prevouts.len() { keys.push(Short.of(std.crypto.sha256(e.tx.prevouts[k].script))) }
+        let at: u64 = 0
+        let t = try { take_tx(e.tx.raw, mut at)? } catch { Truncated { .. } => continue }
+        for k in 0..t.outputs.len() { keys.push(Short.of(std.crypto.sha256(cut(e.tx.raw, t.outputs[k].script)))) }
+    }
+    for k in keys { m.touched.add(k) }
+}
+
+/// Adds `tx`, unless it is there already. It replaces the transactions that it conflicts with,
+/// except when one of them arrived after number `seen`: then `tx` is left out.
+pub fn Mempool.add(mut m: Mempool, move tx: MemTx, seen: u64) {
+    if m.txs.contains(tx.id) { return }
+    let at: u64 = 0
+    let t = try { take_tx(tx.raw, mut at)? } catch { Truncated { .. } => return }
+    let replaced: Vec<Id> = []
+    for i in 0..t.inputs.len() {
+        let prev = OutPoint { id: t.inputs[i].prev_txid(tx.raw), vout: t.inputs[i].prev_vout(tx.raw) }
+        let .Some(s) = m.spenders.get_cloned(prev) else { continue }
+        if m.txs.get_view(s.id) is .Some(e) {
+            if e.seq > seen { return }
+        }
+        replaced.push(s.id)
+    }
+    for id in replaced { m.evict(id) }
+    let none = OutPoint { id: [0; 32], vout: 0 }
+    for i in 0..t.outputs.len() {
+        let script = cut(tx.raw, t.outputs[i].script)
+        if is_op_return(script) { continue }
+        m.push_row(script, MemRow { id: tx.id, spend: false, index: i.to_u32(), value: t.outputs[i].value, prev: none })
+    }
+    let value: u64 = 0
+    for i in 0..t.inputs.len() {
+        let prev = OutPoint { id: t.inputs[i].prev_txid(tx.raw), vout: t.inputs[i].prev_vout(tx.raw) }
+        value = value + tx.prevouts[i].value
+        m.push_row(tx.prevouts[i].script, MemRow { id: tx.id, spend: true, index: i.to_u32(), value: tx.prevouts[i].value, prev: prev })
+        m.spenders.insert(prev, Spender { id: tx.id, index: i.to_u32() })
+    }
+    m.recent.push(Recent { id: tx.id, fee: tx.fee, vsize: tx.vsize(), value: value })
+    if m.recent.len() > RECENT_KEPT {
+        let _ = m.recent.remove(0) ?? m.recent[0]
+    }
+    let id = tx.id
+    m.seq = m.seq + 1
+    m.changed = true
+    m.txs.insert(id, Entry { tx: move tx, seq: m.seq })
+    m.touch_children(id, t.outputs.len())
+}
+
+/// Takes out the transaction `id` and everything that spends from it.
+fn Mempool.evict(mut m: Mempool, id: Id) {
+    let left: Vec<Id> = [id]
+    let k: u64 = 0
+    while k < left.len() {
+        let next = left[k]
+        k += 1
+        if m.txs.get_view(next) is .Some(e) {
+            let at: u64 = 0
+            let n = try { take_tx(e.tx.raw, mut at)?.outputs.len() } catch { Truncated { .. } => 0u64 }
+            for i in 0..n {
+                if m.spenders.get_cloned(OutPoint { id: next.raw, vout: i.to_u32() }) is .Some(s) { left.push(s.id) }
+            }
+        }
+        m.drop(next)
+    }
+}
+
+/// Takes out the transaction `id`, if it is there. What spends from it stays.
+pub fn Mempool.drop(mut m: Mempool, id: Id) {
+    let .Some(e) = m.txs.remove(id) else { return }
+    m.changed = true
+    let at: u64 = 0
+    let t = try { take_tx(e.tx.raw, mut at)? } catch { Truncated { .. } => return }
+    for i in 0..t.outputs.len() { m.drop_rows(cut(e.tx.raw, t.outputs[i].script), id) }
+    for i in 0..t.inputs.len() {
+        m.drop_rows(e.tx.prevouts[i].script, id)
+        let prev = OutPoint { id: t.inputs[i].prev_txid(e.tx.raw), vout: t.inputs[i].prev_vout(e.tx.raw) }
+        let _ = m.spenders.remove(prev)
+    }
+    m.touch_children(id, t.outputs.len())
+}
+
+/// The output that `prev` names, when its transaction is unconfirmed.
+pub fn Mempool.output(m: Mempool, prev: OutPoint) -> Option<Prevout> {
+    let .Some(e) = m.txs.get_view(Id { raw: prev.id }) else { return .None }
+    let .Some(o) = output_at(e.tx.raw, prev.vout) else { return .None }
+    .Some(Prevout { value: o.value, script: cut(e.tx.raw, o.script).to_vec() })
+}
+
+/// Computes the totals again when the transactions changed since the last time. That takes a
+/// while for a big mempool, so there it happens only now and then. `now` is in nanoseconds.
+pub fn Mempool.refresh_totals(mut m: Mempool, now: u64) {
+    if !m.changed || (m.txs.len() > SMALL_POOL && now < m.bins_at + TOTALS_NS) { return }
+    m.changed = false
+    let entries = m.txs.values_view()
+    let rates: Vec<FeeBin> = Vec.with_capacity(entries.len)
+    let vsize: u64 = 0
+    let fees: u64 = 0
+    for i in 0..entries.len {
+        let size = entries[i].tx.vsize()
+        vsize = vsize + size
+        fees = fees + entries[i].tx.fee
+        rates.push(FeeBin { rate: entries[i].tx.fee.to_f64() / (entries[i].tx.weight.to_f64() / 4.0), vsize: size })
+    }
+    m.count = rates.len()
+    m.vsize = vsize
+    m.total_fee = fees
+    m.bins = fee_bins(move rates)
+    m.bins_at = now
+}
+
+fn fee_bins(move rates: Vec<FeeBin>) -> Vec<FeeBin> {
+    rates.sort_unstable_by { a, b => if a.rate > b.rate { .Less } else if a.rate < b.rate { .Greater } else { .Equal } }
+    let bins: Vec<FeeBin> = []
+    let size: u64 = 0
+    let last: f64 = 0.0
+    for r in rates {
+        if size > BIN_VSIZE && last != r.rate {
+            bins.push(FeeBin { rate: last, vsize: size })
+            size = 0
+        }
+        size = size + r.vsize
+        last = r.rate
+    }
+    if size > 0 { bins.push(FeeBin { rate: last, vsize: size }) }
+    bins
+}

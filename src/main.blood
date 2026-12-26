@@ -1,0 +1,241 @@
+// Starts Hematite: brings the index up to date, then serves it while following the chain.
+namespace hematite
+
+/// How long to wait between two looks at bitcoind.
+const POLL_NS: u64 = 200000000
+
+/// The longest wait, however long the last look took.
+const MAX_PAUSE_NS: u64 = 5000000000
+
+/// How many threads talk to bitcoind for the clients.
+const HELPERS: u64 = 2
+
+/// Waits for bitcoind to answer, and checks that it is one that can be used.
+fn wait_for_bitcoind(mut r: Rpc, net: Network) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { BadOption } {
+    let shown = ""
+    loop {
+        let state = try {
+            let body = r.call("getblockchaininfo", "[]")?
+            let info = rpc_result(std.json.Cursor.new(body.view_of()))?
+            if info.field("pruned")?.as_bool()? {
+                fail BadOption.Wrong { message: "bitcoind is pruned, and Hematite needs all blocks" }
+            }
+            let blocks = info.field("blocks")?.as_u64()?
+            let headers = info.field("headers")?.as_u64()?
+            // A regtest chain counts as unfinished when its blocks are old.
+            if blocks == headers && (net == .Regtest || !info.field("initialblockdownload")?.as_bool()?) { return }
+            "bitcoind is still syncing: $blocks of $headers blocks"
+        } catch {
+            RpcError.Down { message } => message,
+            RpcError.Refused { code: _, message } => "bitcoind is not ready: $message",
+            std.json.Bad { .. } => "bitcoind's answer has an unexpected form",
+            _ => ?,
+        }
+        if state != shown { std.sys.Stdio.eprintln(state) }
+        shown = state
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// Brings the index and the mempool up to date once. False when bitcoind can't be asked.
+/// Anything wrong with the index itself is a failure: the next start picks up from what is
+/// safely on disk.
+fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    try {
+        // Until both are from the same moment.
+        loop {
+            while catch_up(mut st, mut r, live)? {}
+            if sync_pool(st, mut r, live, std.sys.Clock.now())? { break }
+        }
+        refresh_fees(mut r, live, std.sys.Clock.now())?
+        shown = ""
+        true
+    } catch {
+        RpcError.Down { message } => {
+            if message != shown { std.sys.Stdio.eprintln(message) }
+            shown = message
+            false
+        },
+        RpcError.Refused { code, message } => {
+            let text = "bitcoind refused: $message ($code)"
+            if text != shown { std.sys.Stdio.eprintln(text) }
+            shown = text
+            false
+        },
+        _ => ?,
+    }
+}
+
+/// How long to leave bitcoind alone after a round of `follow_chain` that took `took`, in
+/// nanoseconds. It gets most of its time for itself when its mempool is long, but a round that took
+/// long for another reason, such as a bitcoind that didn't answer, doesn't put off the next one.
+fn pause_after(took: u64) -> u64 {
+    if took * 5 < POLL_NS { POLL_NS } else if took > MAX_PAUSE_NS / 5 { MAX_PAUSE_NS } else { took * 5 }
+}
+
+fn open_listener(addr: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { BadOption } {
+    try {
+        let l = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 511 })?
+        std.sys.Net.set_nonblocking(l, true) ?? ()
+        std.os.into_raw(move l)
+    } catch { e => fail BadOption.Wrong { message: "can't listen on ${addr.text()}: ${io_message(e)}" } }
+}
+
+fn new_worker(o: Options, key: std.crypto.SipKey, serves: Service) -> Worker {
+    let site = Site { net: o.net, utxos_limit: o.utxos_limit, cors: o.cors.clone(), history_limit: o.history_limit, banner: o.banner.clone(), serves: serves }
+    Worker.new(o.db_dir, move site, key)
+}
+
+/// Server thread `server`.
+fn run_server(o: Options, key: std.crypto.SipKey, serves: Service, server: u64, listener: i32, most: u64, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let w = new_worker(o, key, serves)
+    try { serve(listener, server, most, jobs, done, ears, mut w, live)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("the server stopped: ${io_message(e)}")
+            std.sys.Process.exit(1)
+        },
+    }
+    w.close()
+}
+
+fn run_helper(o: Options, key: std.crypto.SipKey, login: Login, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let w = new_worker(o, key, .Rest)
+    let r = Rpc.new(o.daemon_addr, login)
+    run_errands(jobs, done, ears, mut w, mut r, live)
+    r.disconnect()
+    w.close()
+}
+
+/// Rings `bell` as soon as bitcoind has a new block. Without it a block is seen at the next look,
+/// so nothing depends on it.
+fn run_watcher(o: Options, login: Login, bell: std.sync.Channel<bool>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r = Rpc.new(o.daemon_addr, login)
+    while true {
+        let seen = try {
+            // Answers when there is a new block, or after 20 seconds.
+            r.call("waitfornewblock", "[20000]")?
+            true
+        } catch { _ => false }
+        if seen { let _ = std.sync.Channel.try_send(bell, true) } else { std.sys.Clock.sleep(std.time.seconds(5)) }
+    }
+    r.disconnect()
+}
+
+/// Runs until something fails that a restart has to fix.
+fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { BadOption, std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    let login: Login = match o.cookie {
+        .Some(text) => .Given { text: text.clone() },
+        .None => .File { path: "${o.daemon_dir}/.cookie" },
+    }
+    let key = try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { .. } => fail BadOption.Wrong { message: "the system gives no random numbers" },
+    }
+    std.sys.Fs.make_dir_all(o.db_dir)?
+    let .Some(lock) = std.sys.Fs.try_lock_path("${o.db_dir}/hematite")? else {
+        fail BadOption.Wrong { message: "another Hematite is using the index in ${o.db_dir}" }
+    }
+    defer { std.sys.Fs.Lock.release(move lock) }
+    // Indexing can take days, so an address that is taken is better noticed now.
+    close_raw(open_listener(o.http_addr)?)
+    close_raw(open_listener(o.electrum_addr)?)
+    close_raw(open_listener(o.monitoring_addr)?)
+    let r = Rpc.new(o.daemon_addr, login)
+    wait_for_bitcoind(mut r, o.net)?
+    let st = open_store(o.db_dir)?
+    defer { st.close() }
+    let live = std.sync.Mutex.new(Live.new(st.cat)?)
+    defer { let _ = std.sync.Mutex.into_inner(move live) }
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(MAX_JOBS)
+    defer { std.sync.Channel.close_drain(move jobs) { move j => { let _ = drop_job(move j) } } }
+    let done: std.sync.Mutex<Vec<Done>> = std.sync.Mutex.new([])
+    defer { let _ = std.sync.Mutex.into_inner(move done) }
+    let ears: std.sync.Mutex<Vec<std.sys.Waker>> = std.sync.Mutex.new([])
+    defer {
+        for x in move std.sync.Mutex.into_inner(move ears) { std.sys.Waker.release(move x) }
+    }
+    let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer { std.sync.Channel.close_drain(move bell) { move _b => () } }
+    let shown = ""
+    while !follow_chain(mut st, mut r, live, mut shown)? { std.sys.Clock.sleep(std.time.seconds(1)) }
+    let (most, talks) = conns_per_thread(files, o.threads)
+    let rest = open_listener(o.http_addr)?
+    let electrum = open_listener(o.electrum_addr)?
+    let metrics = open_listener(o.monitoring_addr)?
+    std.sys.Stdio.eprintln("height ${st.ix.height_count() - 1}, serving on http://${o.http_addr.text()} and for Electrum on ${o.electrum_addr.text()}")
+    scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0..o.threads { all.push(fork { run_server(o, key, .Rest, i, rest, most, jobs, done, ears, live) }) }
+        for i in 0..o.threads { all.push(fork { run_server(o, key, .Electrum, o.threads + i, electrum, talks, jobs, done, ears, live) }) }
+        all.push(fork { run_server(o, key, .Metrics, 2 * o.threads, metrics, most, jobs, done, ears, live) })
+        for i in 0..HELPERS { all.push(fork { run_helper(o, key, login, jobs, done, ears, live) }) }
+        all.push(fork { run_watcher(o, login, bell) })
+        let failed: Option<str> = .None
+        let told: (u64, u64) = (0, 0)
+        while failed is .None {
+            let from = std.sys.Clock.now()
+            try { follow_chain(mut st, mut r, live, mut shown)? } catch {
+                std.sys.IoError { kind, path } => {
+                    failed = .Some("${kind.message()} $path")
+                    false
+                },
+                Corrupt { what } => {
+                    failed = .Some("the index is broken: $what")
+                    false
+                },
+                Truncated { at } => {
+                    failed = .Some("a block or transaction from bitcoind ends too early, at $at")
+                    false
+                },
+                MissingOutput { tx } => {
+                    failed = .Some("transaction $tx spends an output that is not in the index")
+                    false
+                },
+            }
+            let mark = live.with { l => (l.cat.version, l.pool.touched.end()) }
+            if mark != told {
+                told = mark
+                wake_all(ears)
+            }
+            let _ = std.sync.Channel.recv_timeout(bell, pause_after(std.sys.Clock.now() - from))
+        }
+        std.sys.Stdio.eprintln("hematite: ${failed ?? ""}")
+        // The threads don't stop by themselves.
+        std.sys.Process.exit(1)
+        for t in move all { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Limits } {
+        try {
+            let o = parse_options(std.os.args(), std.sys.Env.var("HOME") ?? "")?
+            run(o, raise_open_files())?
+            0u8
+        } catch {
+            BadOption.Shown { text } => {
+                std.sys.Stdio.write_out(text) ?? ()
+                0
+            },
+            BadOption.Wrong { message } => {
+                std.sys.Stdio.eprintln("hematite: $message")
+                2
+            },
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("hematite: ${kind.message()} $path")
+                1
+            },
+            Corrupt { what } => {
+                std.sys.Stdio.eprintln("hematite: the index is broken: $what")
+                1
+            },
+            Truncated { at } => {
+                std.sys.Stdio.eprintln("hematite: a block or transaction from bitcoind ends too early, at $at")
+                1
+            },
+            MissingOutput { tx } => {
+                std.sys.Stdio.eprintln("hematite: transaction $tx spends an output that is not in the index")
+                1
+            },
+        }
+    }
+}

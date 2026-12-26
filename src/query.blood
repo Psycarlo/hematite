@@ -1,0 +1,640 @@
+// The questions that requests ask of the index and the mempool, and the JSON of the answers.
+//
+// The field order and every quirk follow Blockstream's electrs, so that replies can be compared
+// byte by byte.
+namespace hematite
+
+/// The index is older than the published catalog: follow it and ask again.
+@derive(Copy)
+pub struct Stale {}
+
+/// A request that gets an error reply.
+pub struct Refusal { status: u32, message: str }
+
+pub fn bad_request(message: str) -> Refusal { Refusal { status: 400, message: message.clone() } }
+
+pub fn not_there(message: str) -> Refusal { Refusal { status: 404, message: message.clone() } }
+
+/// How many transactions a page of confirmed or of unconfirmed history holds.
+pub const CHAIN_PAGE: u64 = 25
+pub const POOL_PAGE: u64 = 50
+
+/// Refuses to combine an index and a mempool from different moments.
+pub fn Live.expect(l: Live, ix: Index) fails { Stale } {
+    if l.cat.version != ix.version { fail Stale {} }
+}
+
+/// Appends a float the way serde_json writes it.
+pub fn push_float(mut out: std.bytes.Bytes, x: f64) {
+    let text = "$x"
+    for i in 0..text.len() {
+        if text.byte(i) != '+' { out.push_byte(text.byte(i)) }
+    }
+}
+
+fn push_quoted_hash(mut out: std.bytes.Bytes, hash: [u8]) {
+    out.push_byte('"')
+    push_hash(mut out, hash)
+    out.push_byte('"')
+}
+
+fn push_quoted_hex(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte('"')
+    push_hex(mut out, data)
+    out.push_byte('"')
+}
+
+fn push_quoted_asm(mut out: std.bytes.Bytes, script: [u8]) {
+    out.push_byte('"')
+    push_asm(mut out, script)
+    out.push_byte('"')
+}
+
+fn push_flag(mut out: std.bytes.Bytes, flag: bool) { out.push_str(if flag { "true" } else { "false" }) }
+
+// Blocks
+
+/// The median of the times of the block at `height` and up to ten before it.
+fn Index.median_time(ix: Index, height: u32) -> u32 {
+    let times: Vec<u32> = []
+    let from = if height > 10 { height - 10 } else { 0 }
+    for h in from..height + 1 { times.push(std.bytes.load_u32_le(ix.header(h), 68)) }
+    times.sort_unstable_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    times[times.len() / 2]
+}
+
+pub fn Index.push_block(ix: Index, mut out: std.bytes.Bytes, height: u32) fails { Truncated } {
+    let b = ix.block(height)
+    let h = read_header(ix.header(height))?
+    out.push_str("{\"id\":")
+    push_quoted_hash(mut out, b.hash)
+    out.push_str(",\"height\":$height,\"version\":${h.version},\"timestamp\":${h.time},\"tx_count\":${b.txs},\"size\":${b.size},\"weight\":${b.weight},\"merkle_root\":")
+    push_quoted_hash(mut out, h.merkle_root)
+    out.push_str(",\"previousblockhash\":")
+    if height == 0 { out.push_str("null") } else { push_quoted_hash(mut out, h.prev) }
+    out.push_str(",\"mediantime\":${ix.median_time(height)},\"nonce\":${h.nonce},\"bits\":${h.bits},\"difficulty\":")
+    push_float(mut out, difficulty(h.bits))
+    out.push_byte('}')
+}
+
+/// Whether the block `hash` is in the best chain, and what follows it.
+pub fn Index.push_block_status(ix: Index, mut out: std.bytes.Bytes, height: Option<u32>) {
+    let .Some(h) = height else {
+        out.push_str("{\"in_best_chain\":false,\"height\":null,\"next_best\":null}")
+        return
+    }
+    out.push_str("{\"in_best_chain\":true,\"height\":$h,\"next_best\":")
+    if h + 1 < ix.height_count() { push_quoted_hash(mut out, ix.block(h + 1).hash) } else { out.push_str("null") }
+    out.push_byte('}')
+}
+
+fn Index.block_txids(ix: Index, height: u32) -> Vec<[u8; 32]> {
+    let b = ix.block(height)
+    let out: Vec<[u8; 32]> = Vec.with_capacity(b.txs.to_u64())
+    for tx in b.first_tx..b.first_tx + b.txs { out.push(ix.txid(tx)) }
+    out
+}
+
+pub fn Index.push_block_txids(ix: Index, mut out: std.bytes.Bytes, height: u32) {
+    let b = ix.block(height)
+    out.reserve(b.txs.to_u64() * 67 + 2)
+    out.push_byte('[')
+    for tx in b.first_tx..b.first_tx + b.txs {
+        if tx > b.first_tx { out.push_byte(',') }
+        push_quoted_hash(mut out, ix.txid(tx))
+    }
+    out.push_byte(']')
+}
+
+pub fn push_txid_list(mut out: std.bytes.Bytes, ids: Vec<[u8; 32]>) {
+    out.push_byte('[')
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(',') }
+        push_quoted_hash(mut out, ids[i])
+    }
+    out.push_byte(']')
+}
+
+// Merkle proofs
+
+/// Every level of the block's Merkle tree, from the txids up to the root.
+fn merkle_levels(move txids: Vec<[u8; 32]>) -> Vec<Vec<[u8; 32]>> {
+    let levels: Vec<Vec<[u8; 32]>> = []
+    let level = move txids
+    while level.len() > 1 {
+        let up: Vec<[u8; 32]> = Vec.with_capacity(level.len() / 2 + 1)
+        for i in 0..(level.len() + 1) / 2 {
+            let pair = std.bytes.Bytes.with_capacity(64)
+            pair.push_bytes(level[2 * i])
+            // An odd one out pairs with itself.
+            pair.push_bytes(level[if 2 * i + 1 < level.len() { 2 * i + 1 } else { 2 * i }])
+            up.push(sha256d(pair.view_of()))
+        }
+        levels.push(std.mem.replace(mut level, move up))
+    }
+    levels.push(move level)
+    levels
+}
+
+/// The hashes that lead from leaf number `pos` up to the root.
+fn merkle_branch(levels: Vec<Vec<[u8; 32]>>, pos: u64) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    let at = pos
+    for i in 0..levels.len() - 1 {
+        let n = levels[i].len()
+        out.push(levels[i][if at % 2 == 1 { at - 1 } else if at + 1 < n { at + 1 } else { at }])
+        at = at / 2
+    }
+    out
+}
+
+pub fn Index.push_merkle_proof(ix: Index, mut out: std.bytes.Bytes, tx: u32) {
+    let height = ix.height_of(tx)
+    let pos = (tx - ix.block(height).first_tx).to_u64()
+    out.push_str("{\"block_height\":$height,\"merkle\":")
+    push_hashes(mut out, merkle_branch(merkle_levels(ix.block_txids(height)), pos))
+    out.push_str(",\"pos\":$pos}")
+}
+
+/// Walks the tree from the top as BIP 37 does: a bit for each node visited, and the hash of each
+/// node that is not opened.
+fn partial_tree(levels: Vec<Vec<[u8; 32]>>, level: u64, node: u64, target: u64, mut bits: Vec<bool>, mut hashes: std.bytes.Bytes) {
+    let above = target >> level.to_u32() == node
+    bits.push(above)
+    if level == 0 || !above {
+        hashes.push_bytes(levels[level][node])
+        return
+    }
+    partial_tree(levels, level - 1, 2 * node, target, mut bits, mut hashes)
+    if 2 * node + 1 < levels[level - 1].len() { partial_tree(levels, level - 1, 2 * node + 1, target, mut bits, mut hashes) }
+}
+
+/// The serialized `merkleblock` message that proves transaction `tx`.
+pub fn Index.merkle_block(ix: Index, tx: u32) -> std.bytes.Bytes {
+    let height = ix.height_of(tx)
+    let b = ix.block(height)
+    let levels = merkle_levels(ix.block_txids(height))
+    let bits: Vec<bool> = []
+    let hashes = std.bytes.Bytes.new()
+    partial_tree(levels, levels.len() - 1, 0, (tx - b.first_tx).to_u64(), mut bits, mut hashes)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ix.header(height))
+    out.push_u32_le(b.txs)
+    push_size(mut out, hashes.len() / 32)
+    out.push_bytes(hashes.view_of())
+    push_size(mut out, (bits.len() + 7) / 8)
+    for i in 0..(bits.len() + 7) / 8 {
+        let byte: u8 = 0
+        for k in 0..8 {
+            if 8 * i + k < bits.len() && bits[8 * i + k] { byte = byte | (1u8 << k.to_u8()) }
+        }
+        out.push_byte(byte)
+    }
+    out
+}
+
+// Transactions
+
+/// A transaction with everything its JSON needs.
+pub struct TxView {
+    raw: Vec<u8>,
+    tx: Tx,
+    /// What each input spends; `None` for a coinbase, or when it is not known any more.
+    prevouts: Vec<Option<Prevout>>,
+    /// The height of its block, when it is confirmed.
+    height: Option<u32>,
+}
+
+fn TxIn.outpoint(i: TxIn, raw: [u8]) -> OutPoint { OutPoint { id: i.prev_txid(raw), vout: i.prev_vout(raw) } }
+
+pub fn Index.tx_view(ix: Index, tx: u32) -> TxView fails { Truncated } {
+    let raw = ix.raw_tx(tx).to_vec()
+    let at: u64 = 0
+    let t = take_tx(raw, mut at)?
+    let prevouts: Vec<Option<Prevout>> = Vec.with_capacity(t.inputs.len())
+    for i in 0..t.inputs.len() {
+        prevouts.push(if t.inputs[i].is_null(raw) { .None } else { ix.output(t.inputs[i].outpoint(raw)) })
+    }
+    TxView { raw: raw, tx: t, prevouts: prevouts, height: .Some(ix.height_of(tx)) }
+}
+
+fn Mempool.tx_view(m: Mempool, id: Id) -> Option<TxView> fails { Truncated } {
+    let .Some(e) = m.txs.get_view(id) else { return .None }
+    let raw = e.tx.raw.clone()
+    let at: u64 = 0
+    let t = take_tx(raw, mut at)?
+    let prevouts: Vec<Option<Prevout>> = Vec.with_capacity(t.inputs.len())
+    for i in 0..e.tx.prevouts.len() {
+        prevouts.push(.Some(Prevout { value: e.tx.prevouts[i].value, script: e.tx.prevouts[i].script.clone() }))
+    }
+    .Some(TxView { raw: raw, tx: t, prevouts: prevouts, height: .None })
+}
+
+/// The transaction `id`: from the chain, the mempool, or a block that was reorganized away.
+pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<TxView> fails { Stale, Truncated } {
+    if ix.find_tx(id) is .Some(tx) { return .Some(ix.tx_view(tx)?) }
+    let pooled = live.with { l =>
+        l.expect(ix)?
+        l.pool.tx_view(Id { raw: id })?
+    }
+    if pooled is .Some(_) { return pooled }
+    let .Some(old) = ix.orphaned_tx(id) else { return .None }
+    let raw = old.to_vec()
+    let at: u64 = 0
+    let t = take_tx(raw, mut at)?
+    let prevouts: Vec<Option<Prevout>> = []
+    for i in 0..t.inputs.len() {
+        if t.inputs[i].is_null(raw) {
+            prevouts.push(.None)
+            continue
+        }
+        let prev = t.inputs[i].outpoint(raw)
+        let found = ix.output(prev)
+        if found is .None { found = live.with { l => l.pool.output(prev) } }
+        prevouts.push(move found)
+    }
+    .Some(TxView { raw: raw, tx: t, prevouts: prevouts, height: .None })
+}
+
+pub fn Index.push_status(ix: Index, mut out: std.bytes.Bytes, height: Option<u32>) {
+    let .Some(h) = height else {
+        out.push_str("{\"confirmed\":false}")
+        return
+    }
+    out.push_str("{\"confirmed\":true,\"block_height\":$h,\"block_hash\":")
+    push_quoted_hash(mut out, ix.block(h).hash)
+    out.push_str(",\"block_time\":${std.bytes.load_u32_le(ix.header(h), 68)}}")
+}
+
+fn push_output(mut out: std.bytes.Bytes, script: [u8], value: u64, net: Network) {
+    out.push_str("{\"scriptpubkey\":")
+    push_quoted_hex(mut out, script)
+    out.push_str(",\"scriptpubkey_asm\":")
+    push_quoted_asm(mut out, script)
+    out.push_str(",\"scriptpubkey_type\":\"${script_type(script).name()}\"")
+    let before = out.len()
+    out.push_str(",\"scriptpubkey_address\":\"")
+    if push_address(mut out, script, net) { out.push_byte('"') } else { out.truncate(before) }
+    out.push_str(",\"value\":$value}")
+}
+
+fn push_input(mut out: std.bytes.Bytes, raw: [u8], i: TxIn, prevout: Option<Prevout>, net: Network) {
+    let script = cut(raw, i.script)
+    out.push_str("{\"txid\":")
+    push_quoted_hash(mut out, i.prev_txid(raw))
+    out.push_str(",\"vout\":${i.prev_vout(raw)},\"prevout\":")
+    if prevout is .Some(p) { push_output(mut out, p.script, p.value, net) } else { out.push_str("null") }
+    out.push_str(",\"scriptsig\":")
+    push_quoted_hex(mut out, script)
+    out.push_str(",\"scriptsig_asm\":")
+    push_quoted_asm(mut out, script)
+    let witness = witness_items(raw, i.witness)
+    if witness.len() > 0 {
+        out.push_str(",\"witness\":[")
+        for k in 0..witness.len() {
+            if k > 0 { out.push_byte(',') }
+            push_quoted_hex(mut out, cut(raw, witness[k]))
+        }
+        out.push_byte(']')
+    }
+    out.push_str(",\"is_coinbase\":")
+    push_flag(mut out, i.is_null(raw))
+    out.push_str(",\"sequence\":${i.sequence}")
+    if prevout is .Some(p) {
+        let in_script = is_p2wsh(p.script)
+        if is_p2sh(p.script) {
+            if last_push(script) is .Some(span) {
+                let redeem = cut(script, span)
+                out.push_str(",\"inner_redeemscript_asm\":")
+                push_quoted_asm(mut out, redeem)
+                in_script = is_p2wsh(redeem)
+            }
+        }
+        if in_script && witness.len() > 0 {
+            out.push_str(",\"inner_witnessscript_asm\":")
+            push_quoted_asm(mut out, cut(raw, witness[witness.len() - 1]))
+        }
+    }
+    out.push_byte('}')
+}
+
+pub fn Index.push_tx(ix: Index, mut out: std.bytes.Bytes, v: TxView, net: Network) {
+    let t = v.tx
+    out.push_str("{\"txid\":")
+    push_quoted_hash(mut out, t.txid(v.raw))
+    out.push_str(",\"version\":${t.version},\"locktime\":${t.locktime},\"vin\":[")
+    let spent: u64 = 0
+    for i in 0..t.inputs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_input(mut out, v.raw, t.inputs[i], v.prevouts[i], net)
+        if v.prevouts[i] is .Some(p) { spent = spent + p.value }
+    }
+    out.push_str("],\"vout\":[")
+    let paid: u64 = 0
+    for i in 0..t.outputs.len() {
+        if i > 0 { out.push_byte(',') }
+        push_output(mut out, cut(v.raw, t.outputs[i].script), t.outputs[i].value, net)
+        paid = paid + t.outputs[i].value
+    }
+    let fee = if spent > paid { spent - paid } else { 0 }
+    out.push_str("],\"size\":${t.size()},\"weight\":${t.weight()},\"fee\":$fee,\"status\":")
+    ix.push_status(mut out, v.height)
+    out.push_byte('}')
+}
+
+pub fn Index.push_txs(ix: Index, mut out: std.bytes.Bytes, all: Vec<TxView>, net: Network) {
+    out.push_byte('[')
+    for i in 0..all.len() {
+        if i > 0 { out.push_byte(',') }
+        ix.push_tx(mut out, all[i], net)
+    }
+    out.push_byte(']')
+}
+
+// Spends
+
+/// The input that spends an output, and the height of its block when it is confirmed.
+@derive(Copy)
+pub struct Spend { id: [u8; 32], vin: u32, height: Option<u32> }
+
+/// What spends each of `prevs`, in the same order.
+pub fn find_spends(ix: Index, live: std.sync.Mutex<Live>, prevs: Vec<OutPoint>) -> Vec<Option<Spend>> fails { Stale } {
+    let out: Vec<Option<Spend>> = Vec.with_capacity(prevs.len())
+    for prev in prevs {
+        let found: Option<Spend> = .None
+        if ix.find_tx(prev.id) is .Some(tx) {
+            if ix.spender(tx, prev.vout) is .Some((by, vin)) {
+                found = .Some(Spend { id: ix.txid(by), vin: vin, height: .Some(ix.height_of(by)) })
+            }
+        }
+        out.push(found)
+    }
+    live.with { l =>
+        l.expect(ix)?
+        for i in 0..prevs.len() {
+            if out[i] is .Some(_) { continue }
+            if l.pool.spenders.get_cloned(prevs[i]) is .Some(s) { out[i] = .Some(Spend { id: s.id.raw, vin: s.index, height: .None }) }
+        }
+    }
+    out
+}
+
+pub fn Index.push_spend(ix: Index, mut out: std.bytes.Bytes, spend: Option<Spend>) {
+    let .Some(s) = spend else {
+        out.push_str("{\"spent\":false}")
+        return
+    }
+    out.push_str("{\"spent\":true,\"txid\":")
+    push_quoted_hash(mut out, s.id)
+    out.push_str(",\"vin\":${s.vin},\"status\":")
+    ix.push_status(mut out, s.height)
+    out.push_byte('}')
+}
+
+// Script history
+
+@derive(Copy)
+struct HistoryTx { tx: u32, id: [u8; 32], spends: bool }
+
+/// Within a block, electrs lists the transactions that spend from the script first, and each
+/// kind by descending raw txid.
+fn history_order(a: HistoryTx, b: HistoryTx) -> std.Ordering {
+    if a.spends != b.spends { return if a.spends { .Less } else { .Greater } }
+    std.bytes.cmp(b.id, a.id)
+}
+
+/// Confirmed transactions of the script, newest first: up to `limit` of them, from the one after
+/// `after` on. An `after` that is not in the history gives none.
+pub fn Index.history_page(ix: Index, script_hash: [u8; 32], after: Option<[u8; 32]>, limit: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let ranges = ix.history(script_hash)
+    if ranges.len() == 0 { return out }
+    let hi = std.bytes.load_u64_be(script_hash, 0)
+    let lo = std.bytes.load_u64_be(script_hash, 8)
+    let r = ranges.len() - 1
+    let at = ranges[r].to
+    let skip: Option<u32> = .None
+    if after is .Some(id) {
+        let .Some(tx) = ix.find_tx(id) else { return out }
+        let s = segment_of_tx(ix.segments, tx)
+        while r > 0 && ranges[r].segment > s { r = r - 1 }
+        if ranges[r].segment != s { return out }
+        let raw = ix.segments[s].table.view_of()
+        let l = ix.segments[s].layout
+        let row = history_bound(raw, l, hi, lo, tx)
+        if row >= ranges[r].to || ix.history_row(s, row).tx != tx { return out }
+        let b = ix.block(ix.height_of(tx))
+        at = history_bound(raw, l, hi, lo, b.first_tx + b.txs)
+        skip = .Some(tx)
+    }
+    loop {
+        if at == ranges[r].from {
+            if r == 0 { break }
+            r = r - 1
+            at = ranges[r].to
+        }
+        // The rows of one block.
+        let s = ranges[r].segment
+        let first = ix.block(ix.height_of(ix.history_row(s, at - 1).tx)).first_tx
+        let from = history_bound(ix.segments[s].table.view_of(), ix.segments[s].layout, hi, lo, first)
+        let group: Vec<HistoryTx> = []
+        for i in from..at {
+            let row = ix.history_row(s, i)
+            let n = group.len()
+            if n > 0 && group[n - 1].tx == row.tx {
+                group[n - 1].spends = group[n - 1].spends || row.is_spend()
+            } else {
+                group.push(HistoryTx { tx: row.tx, id: ix.txid(row.tx), spends: row.is_spend() })
+            }
+        }
+        group.sort_unstable_by(history_order)
+        for g in group {
+            if skip is .Some(last) {
+                if g.tx == last { skip = .None }
+                continue
+            }
+            out.push(g.tx)
+            if out.len() == limit { return out }
+        }
+        at = from
+    }
+    out
+}
+
+/// Unconfirmed transactions of the script, in the order they arrived: up to `limit` of them.
+pub fn Mempool.history_page(m: Mempool, script: Id, limit: u64) -> Vec<Id> {
+    let out: Vec<Id> = []
+    let .Some(rows) = m.history.get_view(script) else { return out }
+    for i in 0..rows.len() {
+        // The rows of one transaction are next to each other.
+        if i > 0 && rows[i - 1].id == rows[i].id { continue }
+        out.push(rows[i].id)
+        if out.len() == limit { break }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Stats { txs: u64, funded: u64, spent: u64, funded_sum: u64, spent_sum: u64 }
+
+pub fn Index.stats(ix: Index, script_hash: [u8; 32]) -> Stats {
+    let s = Stats { txs: 0, funded: 0, spent: 0, funded_sum: 0, spent_sum: 0 }
+    for r in ix.history(script_hash) {
+        let last: Option<u32> = .None
+        for i in r.from..r.to {
+            let row = ix.history_row(r.segment, i)
+            if last != .Some(row.tx) { s.txs = s.txs + 1 }
+            last = .Some(row.tx)
+            if row.is_spend() {
+                s.spent = s.spent + 1
+                s.spent_sum = s.spent_sum + row.value
+            } else {
+                s.funded = s.funded + 1
+                s.funded_sum = s.funded_sum + row.value
+            }
+        }
+    }
+    s
+}
+
+pub fn Mempool.stats(m: Mempool, script: Id) -> Stats {
+    let s = Stats { txs: 0, funded: 0, spent: 0, funded_sum: 0, spent_sum: 0 }
+    let .Some(rows) = m.history.get_view(script) else { return s }
+    for i in 0..rows.len() {
+        if i == 0 || rows[i - 1].id != rows[i].id { s.txs = s.txs + 1 }
+        if rows[i].spend {
+            s.spent = s.spent + 1
+            s.spent_sum = s.spent_sum + rows[i].value
+        } else {
+            s.funded = s.funded + 1
+            s.funded_sum = s.funded_sum + rows[i].value
+        }
+    }
+    s
+}
+
+pub fn push_stats(mut out: std.bytes.Bytes, s: Stats) {
+    out.push_str("{\"funded_txo_count\":${s.funded},\"funded_txo_sum\":${s.funded_sum},\"spent_txo_count\":${s.spent},\"spent_txo_sum\":${s.spent_sum},\"tx_count\":${s.txs}}")
+}
+
+@derive(Copy)
+pub struct Utxo { prev: OutPoint, value: u64, height: Option<u32> }
+
+@derive(Copy)
+struct OpenOutput { tx: u32, vout: u32, value: u64 }
+
+/// The script's confirmed unspent outputs, oldest first. Refuses a script that had more than
+/// `limit` of them at any time.
+fn Index.utxos(ix: Index, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails { Refusal } {
+    let coins: Map<u64, OpenOutput> = Map.new()
+    for r in ix.history(script_hash) {
+        let at = r.from
+        while at < r.to {
+            // Within a block, every output counts before any spend, as in electrs.
+            let b = ix.block(ix.height_of(ix.history_row(r.segment, at).tx))
+            let end = at
+            while end < r.to {
+                let row = ix.history_row(r.segment, end)
+                if row.tx >= b.first_tx + b.txs { break }
+                if !row.is_spend() {
+                    coins.insert(spend_key(row.tx, row.index()), OpenOutput { tx: row.tx, vout: row.index(), value: row.value })
+                    if coins.len() > limit { fail bad_request("Too many history entries") }
+                }
+                end = end + 1
+            }
+            for i in at..end {
+                let row = ix.history_row(r.segment, i)
+                if row.is_spend() { let _ = coins.remove(spend_key(row.prev_tx, row.prev_vout)) }
+            }
+            at = end
+        }
+    }
+    let left = coins.values_view().to_vec()
+    left.sort_unstable_by { a, b =>
+        let x = spend_key(a.tx, a.vout)
+        let y = spend_key(b.tx, b.vout)
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    let out: Vec<Utxo> = Vec.with_capacity(left.len())
+    for c in left {
+        out.push(Utxo { prev: OutPoint { id: ix.txid(c.tx), vout: c.vout }, value: c.value, height: .Some(ix.height_of(c.tx)) })
+    }
+    out
+}
+
+/// The script's unspent outputs, the mempool taken into account.
+pub fn find_utxos(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails { Stale, Refusal } {
+    let confirmed = ix.utxos(script_hash, limit)?
+    live.with { l =>
+        l.expect(ix)?
+        let out: Vec<Utxo> = []
+        for u in confirmed {
+            if !l.pool.spenders.contains(u.prev) { out.push(u) }
+        }
+        if l.pool.history.get_view(Id { raw: script_hash }) is .Some(rows) {
+            for i in 0..rows.len() {
+                let prev = OutPoint { id: rows[i].id.raw, vout: rows[i].index }
+                if rows[i].spend || l.pool.spenders.contains(prev) { continue }
+                out.push(Utxo { prev: prev, value: rows[i].value, height: .None })
+            }
+        }
+        out
+    }
+}
+
+pub fn Index.push_utxos(ix: Index, mut out: std.bytes.Bytes, all: Vec<Utxo>) {
+    out.push_byte('[')
+    for i in 0..all.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"txid\":")
+        push_quoted_hash(mut out, all[i].prev.id)
+        out.push_str(",\"vout\":${all[i].prev.vout},\"status\":")
+        ix.push_status(mut out, all[i].height)
+        out.push_str(",\"value\":${all[i].value}}")
+    }
+    out.push_byte(']')
+}
+
+// Mempool
+
+pub fn Mempool.push_totals(m: Mempool, mut out: std.bytes.Bytes) {
+    out.push_str("{\"count\":${m.count},\"vsize\":${m.vsize},\"total_fee\":${m.total_fee},\"fee_histogram\":")
+    m.push_bins(mut out)
+    out.push_byte('}')
+}
+
+/// The fee histogram: pairs of a rate and the virtual bytes that pay at least that, and less than
+/// the pair before.
+pub fn Mempool.push_bins(m: Mempool, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for i in 0..m.bins.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        push_float(mut out, m.bins[i].rate)
+        out.push_str(",${m.bins[i].vsize}]")
+    }
+    out.push_byte(']')
+}
+
+pub fn push_pool_ids(mut out: std.bytes.Bytes, ids: Vec<Id>) {
+    out.reserve(ids.len() * 67 + 2)
+    out.push_byte('[')
+    for i in 0..ids.len() {
+        if i > 0 { out.push_byte(',') }
+        push_quoted_hash(mut out, ids[i].raw)
+    }
+    out.push_byte(']')
+}
+
+pub fn Mempool.push_recent(m: Mempool, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    let n = m.recent.len()
+    for i in 0..n {
+        let r = m.recent[n - 1 - i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"txid\":")
+        push_quoted_hash(mut out, r.id.raw)
+        out.push_str(",\"fee\":${r.fee},\"vsize\":${r.vsize},\"value\":${r.value}}")
+    }
+    out.push_byte(']')
+}

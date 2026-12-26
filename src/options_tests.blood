@@ -1,0 +1,45 @@
+namespace hematite
+
+/// What the options come to as text, or the complaint.
+priv fn options_text(args: Vec<str>) -> str {
+    try {
+        let o = parse_options(args, "/home/x")?
+        "${o.db_dir} ${o.daemon_dir} ${o.daemon_addr} ${o.http_addr} ${o.electrum_addr} ${o.monitoring_addr} ${o.cookie ?? "-"} ${o.cors ?? "-"} ${o.utxos_limit} ${o.history_limit} ${o.threads}"
+    } catch {
+        BadOption.Wrong { message } => "wrong: $message",
+        BadOption.Shown { text } => "shown: ${text[0..8]}",
+    }
+}
+
+test "defaults" {
+    assert options_text([]) == "./db/mainnet /home/x/.bitcoin 127.0.0.1:8332 127.0.0.1:3000 127.0.0.1:50001 127.0.0.1:4224 - - 500 500 4"
+    assert options_text(["--network", "signet"]) == "./db/signet /home/x/.bitcoin/signet 127.0.0.1:38332 127.0.0.1:3003 127.0.0.1:60601 127.0.0.1:54224 - - 500 500 4"
+}
+
+test "the options that Bark's tests pass to electrs" {
+    let args: Vec<str> = [
+        "-vvvv", "--timestamp", "--network", "regtest", "--db-dir", "/d", "--daemon-rpc-addr", "127.0.0.1:1", "--daemon-dir", "/b",
+        "--cookie", "u:p", "--electrum-rpc-addr", "127.0.0.1:2", "--monitoring-addr", "127.0.0.1:3", "--http-addr", "127.0.0.1:4",
+        "--zmq-addr", "127.0.0.1:5", "--cors", "*",
+    ]
+    assert options_text(args) == "/d/regtest /b/regtest 127.0.0.1:1 127.0.0.1:4 127.0.0.1:2 127.0.0.1:3 u:p * 500 500 4"
+}
+
+test "the form with an equals sign" {
+    assert options_text(["--cookie=u:p=q", "--http-addr=localhost:80"]) == "./db/mainnet /home/x/.bitcoin 127.0.0.1:8332 127.0.0.1:80 127.0.0.1:50001 127.0.0.1:4224 u:p=q - 500 500 4"
+}
+
+test "mistakes are named" {
+    assert options_text(["--htp-addr", "x"]) == "wrong: unknown option --htp-addr"
+    assert options_text(["--http-addr"]) == "wrong: --http-addr needs a value"
+    assert options_text(["--http-addr", "x"]) == "wrong: --http-addr needs an address like 127.0.0.1:3000, not \"x\""
+    assert options_text(["--network", "moon"]) == "wrong: unknown network \"moon\""
+    assert options_text(["--utxos-limit", "-1"]) == "wrong: --utxos-limit needs a number, not \"-1\""
+    assert options_text(["--http-threads", "0"]) == "wrong: --http-threads must be 1 to 256"
+    assert options_text(["now"]) == "wrong: unexpected argument \"now\""
+}
+
+test "help and version" {
+    assert options_text(["--network", "moon", "--help"]) == "shown: hematite"
+    assert options_text(["-V"]) == "shown: hematite"
+}

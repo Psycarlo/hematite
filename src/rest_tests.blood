@@ -1,0 +1,178 @@
+namespace hematite
+
+/// A server thread's state over the index in "/ix".
+priv fn test_worker(st: Store) -> Worker needs { std.sys.Fs } {
+    let ix = Index.new("/ix")
+    ix.follow(st.cat)
+    let site = Site { net: .Regtest, utxos_limit: 2, cors: .None, history_limit: 100, banner: "hello", serves: .Rest }
+    Worker { ix: ix, site: site, subs: Subs.new(std.crypto.SipKey.from_bytes([7; 16])), chunks: [] }
+}
+
+/// The status and body of the answer to a GET request.
+priv fn ask(mut w: Worker, live: std.sync.Mutex<Live>, path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(r) = w.answer(live, Request { method: "GET", path: path.clone(), query: "", body: [] }) else { return "bitcoind" }
+    "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}"
+}
+
+/// The hash as the API writes it, which is backwards.
+priv fn name_of(id: [u8; 32]) -> str { hash_text(id) }
+
+/// How the path names the script that repeats `byte`.
+priv fn script_path(byte: u8) -> str { "/scripthash/${hex_text(script_hash_of(byte))}" }
+
+test "replies about the chain" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs } {
+        let c = small_chain()
+        let st = open_store("/ix")?
+        defer st.close()
+        for i in 0..4 { add(mut st, c.blocks[i])? }
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+
+        let tip = name_of(st.ix.block(3).hash)
+        assert ask(mut w, live, "/blocks/tip/height") == "200 3"
+        assert ask(mut w, live, "/blocks/tip/hash") == "200 $tip"
+        assert ask(mut w, live, "/block-height/3") == "200 $tip"
+        assert ask(mut w, live, "/block-height/4") == "404 Block not found"
+        assert ask(mut w, live, "/block-height/x") == "400 Invalid number"
+        assert ask(mut w, live, "/block/$tip/txids") == "200 [\"${name_of(c.ids[6])}\",\"${name_of(c.ids[7])}\"]"
+        assert ask(mut w, live, "/tx/${name_of(c.ids[7])}/hex") == "200 ${hex_text(c.raws[7])}"
+        assert ask(mut w, live, "/tx/zz") == "400 Invalid hex string"
+        assert ask(mut w, live, "/tx/$tip") == "404 Transaction not found"
+        assert ask(mut w, live, "/tx/${name_of(c.ids[5])}/outspend/0") == "200 {\"spent\":true,\"txid\":\"${name_of(c.ids[7])}\",\"vin\":0,\"status\":{\"confirmed\":true,\"block_height\":3,\"block_hash\":\"$tip\",\"block_time\":1700000003}}"
+        assert ask(mut w, live, "/tx/${name_of(c.ids[7])}/outspend/0") == "200 {\"spent\":false}"
+        // Transaction 5 is one of two in its block, so its proof is the coinbase's id.
+        assert ask(mut w, live, "/tx/${name_of(c.ids[5])}/merkle-proof") == "200 {\"block_height\":2,\"merkle\":[\"${name_of(c.ids[4])}\"],\"pos\":1}"
+        let stats = "\"chain_stats\":{\"funded_txo_count\":3,\"funded_txo_sum\":149,\"spent_txo_count\":2,\"spent_txo_sum\":70,\"tx_count\":4}"
+        assert ask(mut w, live, script_path(0x61)).contains(stats)
+        // This script has had more unspent outputs than the limit.
+        assert ask(mut w, live, "${script_path(0x62)}/utxo") == "400 Too many history entries"
+        assert ask(mut w, live, "/scripthash/00") == "400 Invalid scripthash"
+        assert ask(mut w, live, "/nothing").starts_with("404 ")
+    }
+}
+
+test "a worker moves to the published chain" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs } {
+        let c = small_chain()
+        let st = open_store("/ix")?
+        defer st.close()
+        for i in 0..3 { add(mut st, c.blocks[i])? }
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+        assert ask(mut w, live, "/blocks/tip/height") == "200 2"
+        add(mut st, c.blocks[3])?
+        assert ask(mut w, live, "/blocks/tip/height") == "200 2"
+        publish(mut st, live, 0)
+        assert ask(mut w, live, "/blocks/tip/height") == "200 3"
+        st.pop_to(1)?
+        publish(mut st, live, st.ix.tx_count())
+        assert ask(mut w, live, "/blocks/tip/height") == "200 0"
+        assert ask(mut w, live, "/tx/${name_of(c.ids[7])}/status") == "200 {\"confirmed\":false}"
+    }
+}
+
+test "replies about the mempool" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs } {
+        let c = small_chain()
+        let st = open_store("/ix")?
+        defer st.close()
+        for i in 0..4 { add(mut st, c.blocks[i])? }
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+
+        // A child that comes before its parent, and one whose parent is unknown.
+        let parent = make_tx([Coin { id: c.ids[7], vout: 0 }], [(40, 0x64), (30, 0x64)])
+        let child = make_tx([Coin { id: sha256d(parent), vout: 1 }], [(25, 0x65)])
+        let stray = make_tx([Coin { id: script_hash_of(1), vout: 0 }], [(1, 0x64)])
+        assert admit(st.ix, live, [child.clone(), stray, parent.clone(), c.raws[7].clone()], ANY_SEQ)
+        live.with { l => l.pool.refresh_totals(1) }
+        // 9 of the first fee is 79 - 70, and 5 of the second is 30 - 25.
+        assert ask(mut w, live, "/mempool").starts_with("200 {\"count\":2,\"vsize\":${parent.len() + child.len()},\"total_fee\":14,")
+        assert ask(mut w, live, "${script_path(0x64)}/utxo") == "200 [{\"txid\":\"${name_of(sha256d(parent))}\",\"vout\":0,\"status\":{\"confirmed\":false},\"value\":40}]"
+        assert ask(mut w, live, "/tx/${name_of(sha256d(parent))}/outspend/1") == "200 {\"spent\":true,\"txid\":\"${name_of(sha256d(child))}\",\"vin\":0,\"status\":{\"confirmed\":false}}"
+        assert ask(mut w, live, "/tx/${name_of(c.ids[7])}/outspend/0").starts_with("200 {\"spent\":true,")
+        let stats = "\"mempool_stats\":{\"funded_txo_count\":2,\"funded_txo_sum\":70,\"spent_txo_count\":1,\"spent_txo_sum\":30,\"tx_count\":2}"
+        assert ask(mut w, live, script_path(0x64)).contains(stats)
+
+        // A replacement: the old transactions leave after the new one came.
+        let other = make_tx([Coin { id: c.ids[7], vout: 0 }], [(60, 0x65)])
+        assert admit(st.ix, live, [other.clone()], ANY_SEQ)
+        live.with { l =>
+            l.pool.drop(Id { raw: sha256d(child) })
+            l.pool.drop(Id { raw: sha256d(parent) })
+            l.pool.refresh_totals(2)
+        }
+        assert ask(mut w, live, "/tx/${name_of(c.ids[7])}/outspend/0").contains(name_of(sha256d(other)))
+        assert ask(mut w, live, "/mempool/txids") == "200 [\"${name_of(sha256d(other))}\"]"
+        assert ask(mut w, live, "${script_path(0x64)}/utxo") == "200 []"
+        live.with { l =>
+            l.pool.drop(Id { raw: sha256d(other) })
+            assert l.pool.txs.len() == 0
+            assert l.pool.history.len() == 0
+            assert l.pool.spenders.len() == 0
+        }
+    }
+}
+
+test "packages that are not a list of strings" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs } {
+        let st = open_store("/ix")?
+        defer st.close()
+        add(mut st, small_chain().blocks[0])?
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+        let nobody = Rpc.new(std.sys.SocketAddr.parse("127.0.0.1:1")?, .Given { text: "a:b" })
+        for (body, answer) in [
+            ("", "Invalid JSON: expected an array of strings"), ("{}", "Invalid JSON: expected an array of strings"),
+            ("[\"aa\"", "Invalid JSON: expected an array of strings"), ("[\"aa\"] x", "Invalid JSON: expected an array of strings"),
+            ("[\"aa\"][]", "Invalid JSON: expected an array of strings"), ("[1]", "Invalid JSON: expected an array of strings"),
+            (" [\"aa\"] \r\n\t", "Invalid transaction size for item 0"), ("[]", "Connection error"),
+        ] {
+            let raw: [u8] = std.bytes.of_str(body)
+            let r = w.run_errand(mut nobody, live, Request { method: "POST", path: "/txs/package", query: "", body: raw.to_vec() })
+            assert r.status == 400
+            assert std.text.from_utf8_lossy(r.body.view_of()) == answer
+        }
+    }
+}
+
+test "a broadcast without bitcoind says so" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs } {
+        let c = small_chain()
+        let st = open_store("/ix")?
+        defer st.close()
+        add(mut st, c.blocks[0])?
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+        let nobody = Rpc.new(std.sys.SocketAddr.parse("127.0.0.1:1")?, .Given { text: "a:b" })
+        let q = Request { method: "POST", path: "/tx", query: "", body: c.raws[2].clone() }
+        assert w.answer(live, q) is .None
+        assert w.run_errand(mut nobody, live, q).status == 400
+        let .Some(r2) = w.answer(live, Request { method: "PUT", path: "/tx", query: "", body: [] }) else { assert false; return }
+        assert r2.status == 404
+    }
+}
+
+test "reading numbers and query strings" {
+    assert parse_number("+12", 99) == .Some(12)
+    assert parse_number("100", 99) is .None
+    assert parse_number("", 99) is .None
+    assert parse_number("+", 99) is .None
+    assert parse_number("-1", 99) is .None
+    assert query_value("a=1&tx=%41b+c&tx=d", "a") == .Some("1")
+    assert query_value("tx=%41b+c", "tx") == .Some("Ab c")
+    assert query_value("tx=1&tx=2", "tx") == .Some("2")
+    assert query_value("tx", "tx") == .Some("")
+    assert query_value("txs=1", "tx") is .None
+}

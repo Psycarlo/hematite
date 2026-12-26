@@ -1,0 +1,226 @@
+// Which scripts changed, and who wants to know. The Electrum server tells its clients when the
+// history of a script they subscribed to changes; only scripts that something touched are looked at
+// again.
+namespace hematite
+
+/// The part of a script hash that the index keeps, as a map key.
+@derive(Copy, Eq)
+pub struct Short { hi: u64, lo: u64 }
+
+impl std.SipHash for Short {
+    fn sip_hash(x: Short, key: std.crypto.SipKey) -> u64 {
+        let b: [u8; 16] = [0; 16]
+        std.bytes.store_u64_be_slice(mut b, 0, x.hi)
+        std.bytes.store_u64_be_slice(mut b, 8, x.lo)
+        let v: [u8] = b
+        v.sip_hash(key)
+    }
+}
+
+pub fn Short.of(script_hash: [u8; 32]) -> Short {
+    Short { hi: std.bytes.load_u64_be(script_hash, 0), lo: std.bytes.load_u64_be(script_hash, 8) }
+}
+
+/// How many touched scripts are remembered.
+const MAX_TOUCHED: u64 = 1048576
+
+/// The scripts whose history changed, in the order that it did. Each reader remembers the position
+/// it has read up to.
+pub struct Touched {
+    /// The position of the first of `keys`. What was before it is forgotten.
+    base: u64,
+    keys: Vec<Short>,
+}
+
+pub fn Touched.new() -> Touched { Touched { base: 0, keys: [] } }
+
+/// The position that the next script gets.
+pub fn Touched.end(t: Touched) -> u64 { t.base + t.keys.len() }
+
+pub fn Touched.add(mut t: Touched, key: Short) {
+    if t.keys.len() >= MAX_TOUCHED {
+        let half = t.keys.len() / 2
+        t.keys = t.keys[half..t.keys.len()].to_vec()
+        t.base = t.base + half
+    }
+    t.keys.push(key)
+}
+
+/// Any script may have changed.
+pub fn Touched.add_everything(mut t: Touched) {
+    t.base = t.end() + 1
+    t.keys = []
+}
+
+/// Adds everything that a log which started empty has.
+pub fn Touched.join(mut t: Touched, other: Touched) {
+    if other.base > 0 {
+        t.add_everything()
+        return
+    }
+    for k in other.keys { t.add(k) }
+}
+
+/// The scripts touched from position `from` on; `None` when that is not known any more, so any
+/// script may be among them.
+pub fn Touched.since(t: Touched, from: u64) -> Option<Vec<Short>> {
+    if from < t.base { .None } else { .Some(t.keys[from - t.base..t.keys.len()].to_vec()) }
+}
+
+/// A script that connections of this thread subscribed to.
+struct Watched {
+    script: Id,
+    /// The status that the subscribers know; `None` for a script without history.
+    status: Option<Id>,
+    /// The descriptors of their connections.
+    fds: Vec<i32>,
+    /// It was touched, and its place in `Subs.due` is waiting for its turn.
+    due: bool,
+    /// Some subscribers know another status than `status`, so they are told even if it stays.
+    split: bool,
+    /// The next one with the same `Short`, or `NOWHERE`. Different scripts never share one, but
+    /// clients can make up hashes that do. A client has at most one of them.
+    next: u64,
+}
+
+const NOWHERE: u64 = 18446744073709551615
+
+/// How many scripts one connection may subscribe to. All of a thread's connections together may as
+/// many as fit into `MAX_HELD`.
+const MAX_WATCHED: u64 = 50000
+
+/// Roughly how much memory a subscription takes.
+const WATCHED_BYTES: u64 = 256
+
+/// The scripts that one thread watches for its connections.
+pub struct Subs {
+    key: std.crypto.SipKey,
+    /// Entries without subscribers are free, and listed in `free`.
+    all: Vec<Watched>,
+    free: Vec<u64>,
+    /// The first entry for each `Short`.
+    first: std.SecureMap<Short, u64>,
+    due: Vec<u64>,
+    /// How many of `due` had their turn.
+    looked: u64,
+    /// How far the log of touched scripts is read.
+    seen: u64,
+    /// The index version that the connections were told the newest block of.
+    version: u64,
+}
+
+/// `key` keeps clients from choosing scripts that make the maps slow.
+pub fn Subs.new(key: std.crypto.SipKey) -> Subs {
+    Subs { key: key, all: [], free: [], first: std.SecureMap.with_key(key), due: [], looked: 0, seen: 0, version: 0 }
+}
+
+fn Subs.find(s: Subs, script: Id) -> Option<u64> {
+    let at = s.first.get_cloned(Short.of(script.raw)) ?? NOWHERE
+    while at != NOWHERE {
+        if s.all[at].script == script { return .Some(at) }
+        at = s.all[at].next
+    }
+    .None
+}
+
+/// The status that a script's subscribers know, unless it has changed since or nobody watches it.
+pub fn Subs.known(s: Subs, script: Id) -> Option<Option<Id>> {
+    let .Some(at) = s.find(script) else { return .None }
+    if s.all[at].due { .None } else { .Some(s.all[at].status) }
+}
+
+/// Notes that a subscriber of `script` was told `status`.
+pub fn Subs.told(mut s: Subs, script: Id, status: Option<Id>) {
+    if s.find(script) is .Some(at) {
+        if s.all[at].status != status { s.all[at].split = true }
+    }
+}
+
+/// Adds a subscriber, who was told `status`.
+pub fn Subs.join(mut s: Subs, script: Id, fd: i32, status: Option<Id>) {
+    if s.find(script) is .Some(at) {
+        s.all[at].fds.push(fd)
+        s.told(script, status)
+        return
+    }
+    let short = Short.of(script.raw)
+    let next = s.first.get_cloned(short) ?? NOWHERE
+    let fresh = Watched { script: script, status: status, fds: [fd], due: false, split: false, next: next }
+    let at = s.free.pop() ?? NOWHERE
+    if at == NOWHERE {
+        at = s.all.len()
+        s.all.push(move fresh)
+    } else {
+        // It may still be listed in `due` from its last use.
+        fresh.due = s.all[at].due
+        s.all[at] = move fresh
+    }
+    s.first.insert(short, at)
+}
+
+/// Takes out a subscriber.
+pub fn Subs.leave(mut s: Subs, script: Id, fd: i32) {
+    let .Some(at) = s.find(script) else { return }
+    for i in 0..s.all[at].fds.len() {
+        if s.all[at].fds[i] == fd {
+            let _ = s.all[at].fds.swap_remove(i) ?? fd
+            break
+        }
+    }
+    if s.all[at].fds.len() > 0 { return }
+    s.all[at].fds = []
+    let short = Short.of(script.raw)
+    let next = s.all[at].next
+    let k = s.first.get_cloned(short) ?? NOWHERE
+    if k == at {
+        if next == NOWHERE { let _ = s.first.remove(short) } else { s.first.insert(short, next) }
+    } else {
+        while s.all[k].next != at { k = s.all[k].next }
+        s.all[k].next = next
+    }
+    s.free.push(at)
+}
+
+/// Queues the entry `at` for another look.
+fn Subs.expect_change(mut s: Subs, at: u64) {
+    if s.all[at].due || s.all[at].fds.len() == 0 { return }
+    s.all[at].due = true
+    s.due.push(at)
+}
+
+/// The entry that has waited longest for another look.
+pub fn Subs.next_due(s: Subs) -> Option<u64> { if s.looked < s.due.len() { .Some(s.due[s.looked]) } else { .None } }
+
+/// The entry `at`, which `next_due` gave, had its look.
+pub fn Subs.settle(mut s: Subs, at: u64) {
+    s.all[at].due = false
+    s.looked = s.looked + 1
+    if s.looked == s.due.len() {
+        s.due.clear()
+        s.looked = 0
+    }
+}
+
+/// Reads the log, and queues the watched scripts that were touched.
+pub fn Subs.read_log(mut s: Subs, live: std.sync.Mutex<Live>) {
+    let from = s.seen
+    let nobody = s.first.is_empty()
+    let (fresh, end) = live.with { l =>
+        let end = l.pool.touched.end()
+        // Without subscribers there is nothing to look up.
+        let fresh: Option<Vec<Short>> = if nobody || end == from { .Some([]) } else { l.pool.touched.since(from) }
+        (fresh, end)
+    }
+    s.seen = end
+    if fresh is .Some(keys) {
+        for k in keys {
+            let at = s.first.get_cloned(k) ?? NOWHERE
+            while at != NOWHERE {
+                s.expect_change(at)
+                at = s.all[at].next
+            }
+        }
+    } else {
+        for at in 0..s.all.len() { s.expect_change(at) }
+    }
+}

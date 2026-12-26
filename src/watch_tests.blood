@@ -1,0 +1,51 @@
+namespace hematite
+
+priv fn script_no(n: u8) -> Id { Id { raw: [n; 32] } }
+
+test "the log of touched scripts forgets its beginning" {
+    let t = Touched.new()
+    t.add(Short.of([1; 32]))
+    t.add(Short.of([2; 32]))
+    let .Some(all) = t.since(0) else { assert false; return }
+    assert all.len() == 2
+    let .Some(last) = t.since(1) else { assert false; return }
+    assert last.len() == 1 && last[0] == Short.of([2; 32])
+    let end = t.end()
+    t.add_everything()
+    assert t.since(end) is .None
+    assert t.since(t.end()) is .Some(_)
+}
+
+test "subscribers come and go" {
+    let s = Subs.new(std.crypto.SipKey.from_bytes([7; 16]))
+    // Two scripts that share their first bytes, and one that doesn't.
+    let a = script_no(1)
+    let twin = script_no(1)
+    twin.raw[31] = 9
+    twin.raw[20] = 9
+    let b = script_no(2)
+    s.join(a, 10, .None)
+    s.join(b, 10, .Some(b))
+    s.join(a, 11, .None)
+    assert Short.of(a.raw) == Short.of(twin.raw)
+    s.join(twin, 12, .None)
+    assert s.known(a) == .Some(.None) && s.known(b) == .Some(.Some(b)) && s.known(script_no(3)) is .None
+    let .Some(at) = s.find(a) else { assert false; return }
+    s.expect_change(at)
+    s.expect_change(at)
+    assert s.next_due() == .Some(at) && s.known(a) is .None
+    s.leave(a, 10)
+    assert s.find(a) == .Some(at)
+    s.leave(a, 11)
+    assert s.find(a) is .None && s.find(twin) is .Some(_)
+    // The entry is used again while it is still due.
+    let c = script_no(4)
+    s.join(c, 13, .None)
+    assert s.find(c) == .Some(at) && s.known(c) is .None
+    s.settle(at)
+    assert s.next_due() is .None && s.known(c) == .Some(.None)
+    s.leave(twin, 12)
+    s.leave(b, 10)
+    s.leave(c, 13)
+    assert s.first.is_empty() && s.free.len() == s.all.len()
+}

@@ -1,0 +1,372 @@
+// The HTTP/1.1 server. Each worker thread runs its own loop over the connections it accepted;
+// all of them accept from the same listener.
+namespace hematite
+
+pub struct Request { method: str, path: str, query: str, body: Vec<u8> }
+
+pub struct Reply {
+    status: u32,
+    kind: str,
+    /// For how many seconds the reply may be cached, when it may.
+    ttl: Option<u32>,
+    body: std.bytes.Bytes,
+}
+
+const MAX_HEAD: u64 = 65536
+const MAX_BODY: u64 = 1000000
+
+/// How many bytes a request with a chunked body may take, with its headers and all the lines
+/// between the chunks.
+const MAX_CHUNKED: u64 = 2200000
+
+/// The longest line with the size of a chunk.
+const MAX_SIZE_LINE: u64 = 1024
+
+/// How many connections one thread holds at most, however many files may be open.
+const MAX_CONNS: u64 = 4096
+
+/// The same for Electrum clients, which stay connected.
+const MAX_TALKS: u64 = 16384
+
+/// How many bytes the buffers of one thread's connections may take.
+const MAX_HELD: u64 = 134217728
+
+/// How many requests of one connection are answered before the others get their turn, and after how
+/// many nanoseconds it is over even with fewer.
+const TURN: u64 = 16
+const TURN_NS: u64 = 2000000
+
+/// How many requests wait for a helper thread at most.
+pub const MAX_JOBS: u64 = 64
+
+/// How many bytes one read takes at most.
+const READ_BYTES: u64 = 65536
+
+const SECOND: u64 = 1000000000
+
+/// The listener's token; a connection's token is its descriptor.
+const LISTENER: u64 = 9223372036854775808
+
+/// The token of the wake-up that comes with a helper's reply.
+const HELPER: u64 = 9223372036854775809
+
+/// What happens to the connection after a reply.
+@derive(Copy, Eq)
+enum Link {
+    Close
+    /// Stays open, as HTTP/1.1 has it.
+    Keep
+    /// Stays open because a client that speaks 1.0 asked for it; the reply has to confirm it.
+    Agreed
+}
+
+/// What the bytes received so far amount to.
+enum Parsed {
+    /// More bytes are needed. `head` when the headers are complete, `expects` when the client
+    /// waits for a go-ahead before it sends the body.
+    Partial { head: bool, expects: bool }
+    Broken { status: u32, message: str }
+    /// A request that takes the first `used` bytes.
+    Whole { request: Request, link: Link, used: u64 }
+}
+
+/// Same text, where `word` is in small letters and `value` in any.
+fn is_word(value: [u8], word: str) -> bool {
+    if value.len != word.len() { return false }
+    for i in 0..value.len {
+        if lower(value[i]) != word.byte(i) { return false }
+    }
+    true
+}
+
+fn is_blank(c: u8) -> bool { c == 32 || c == 9 }
+
+/// Any but the tab, which may stand where a space may.
+fn is_control(c: u8) -> bool { c < 32 && c != 9 || c == 127 }
+
+/// The bytes of `raw` between `from` and `to`, without the blanks around them.
+fn trimmed(raw: [u8], from: u64, to: u64) -> [u8] {
+    let a = from
+    let b = to
+    while a < b && is_blank(raw[a]) { a = a + 1 }
+    while b > a && is_blank(raw[b - 1]) { b = b - 1 }
+    raw[a..b]
+}
+
+/// `word` is one of the items of a list like "keep-alive, upgrade".
+fn has_item(value: [u8], word: str) -> bool {
+    let from: u64 = 0
+    while from <= value.len {
+        let to = find_bytes(value, b",", from) ?? value.len
+        if is_word(trimmed(value, from, to), word) { return true }
+        from = to + 1
+    }
+    false
+}
+
+/// A character that a header's name may have.
+fn in_name(c: u8) -> bool {
+    if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { return true }
+    for x in b"!#$%&'*+-.^_`|~" {
+        if x == c { return true }
+    }
+    false
+}
+
+/// What the headers say about the connection and the body.
+@derive(Copy)
+struct Head { length: Option<u64>, chunked: bool, close: bool, keep: bool, expects: bool }
+
+/// Reads the header lines, each with its line end. `None` when a proxy in front of this server
+/// could read them in another way: that could smuggle a request past it.
+fn read_head(raw: [u8]) -> Option<Head> {
+    let h = Head { length: .None, chunked: false, close: false, keep: false, expects: false }
+    let at: u64 = 0
+    while at < raw.len {
+        let end = find_bytes(raw, b"\r\n", at) ?? raw.len
+        let colon = at
+        while colon < end && in_name(raw[colon]) { colon = colon + 1 }
+        if colon == at || colon == end || raw[colon] != 58 { return .None }
+        for i in colon..end {
+            if is_control(raw[i]) { return .None }
+        }
+        let name = raw[at..colon]
+        let value = trimmed(raw, colon + 1, end)
+        if is_word(name, "content-length") {
+            let .Some(n) = number_of(value) else { return .None }
+            if h.length is .Some(before) {
+                if before != n { return .None }
+            }
+            h.length = .Some(n)
+        } else if is_word(name, "transfer-encoding") {
+            if h.chunked || !is_word(value, "chunked") { return .None }
+            h.chunked = true
+        } else if is_word(name, "connection") {
+            if has_item(value, "close") { h.close = true }
+            if has_item(value, "keep-alive") { h.keep = true }
+        } else if is_word(name, "expect") {
+            if is_word(value, "100-continue") { h.expects = true }
+        }
+        at = end + 2
+    }
+    if h.chunked && h.length is .Some(_) { return .None }
+    .Some(h)
+}
+
+/// What a request says before its body.
+struct Start {
+    method: str,
+    path: str,
+    query: str,
+    link: Link,
+    head: Head,
+    /// Where the body starts.
+    end: u64,
+}
+
+/// How far the reading of an incomplete request got, so that the next bytes don't start it over.
+struct Progress {
+    /// Below this many bytes the request can't be whole.
+    need: u64,
+    /// No empty line ends before this many bytes; it's the end of the headers or of the trailer
+    /// that is looked for.
+    scanned: u64,
+    start: Option<Start>,
+    /// Where the next chunk of a chunked body starts.
+    at: u64,
+    /// The chunks before `at`.
+    body: Vec<u8>,
+}
+
+fn Progress.new() -> Progress { Progress { need: 0, scanned: 0, start: .None, at: 0, body: [] } }
+
+/// Where the first empty line from `from` on is: at the line end before it. With `None`, the next
+/// call goes on from here.
+fn Progress.find_empty_line(mut p: Progress, raw: [u8], from: u64) -> Option<u64> {
+    let known = if p.scanned > 3 { p.scanned - 3 } else { 0 }
+    let found = find_bytes(raw, b"\r\n\r\n", if known > from { known } else { from })
+    if found is .None {
+        p.scanned = raw.len
+        p.need = raw.len + 1
+    }
+    found
+}
+
+@derive(Copy)
+enum Chunks {
+    More
+    Bad
+    /// Too much data.
+    Long
+    /// The body ends before `end`.
+    Done { end: u64 }
+}
+
+/// Reads a line like "1f4;name=value": the chunk's size, or `None` when it isn't one.
+fn chunk_size(line: [u8]) -> Option<u64> {
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < line.len {
+        let .Some(d) = nibble(line[i]) else { break }
+        if i == 8 { return .None }
+        size = size * 16 + d.to_u64()
+        i = i + 1
+    }
+    if i == 0 { return .None }
+    while i < line.len && is_blank(line[i]) { i = i + 1 }
+    // An extension may follow, and doesn't matter.
+    if i < line.len && line[i] != 59 { return .None }
+    for c in line[i..line.len] {
+        if is_control(c) { return .None }
+    }
+    .Some(size)
+}
+
+/// Moves the chunks that are complete from `raw` to `p.body`, from `p.at` on.
+fn read_chunks(raw: [u8], mut p: Progress) -> Chunks {
+    let trailer: u64 = loop {
+        if p.at > MAX_CHUNKED { return .Long }
+        let most = p.at + MAX_SIZE_LINE + 2
+        let .Some(eol) = find_bytes(raw[0..(if raw.len < most { raw.len } else { most })], b"\r\n", p.at) else {
+            p.need = raw.len + 1
+            return if raw.len < most { .More } else { .Bad }
+        }
+        let .Some(size) = chunk_size(raw[p.at..eol]) else { return .Bad }
+        let from = eol + 2
+        if size == 0 { break from }
+        if p.body.len() + size > MAX_BODY { return .Long }
+        let to = from + size
+        if raw.len < to + 2 {
+            p.need = to + 2
+            return .More
+        }
+        if raw[to] != 13 || raw[to + 1] != 10 { return .Bad }
+        p.body.push_bytes(raw[from..to])
+        p.at = to + 2
+    }
+    // Trailer lines, up to an empty one, which can come at once.
+    let .Some(end) = p.find_empty_line(raw, trailer - 2) else { return if raw.len - trailer > MAX_HEAD { .Bad } else { .More } }
+    if end > trailer {
+        if end - trailer > MAX_HEAD || read_head(raw[trailer..end + 2]) is .None { return .Bad }
+    }
+    .Done { end: end + 4 }
+}
+
+fn broken(status: u32, move message: str) -> Parsed { .Broken { status: status, message: message } }
+
+/// Reads the request line and the headers, which end at `end`.
+fn read_start(raw: [u8], from: u64, end: u64) -> Option<Start> {
+    let eol = find_bytes(raw, b"\r\n", from) ?? end
+    for c in raw[from..eol] {
+        if is_control(c) || c == 9 { return .None }
+    }
+    let text: str = try { std.text.from_utf8_slice(raw[from..eol])? } catch { std.Malformed { .. } => return .None }
+    let line = text.split(" ")
+    if line.len() != 3 { return .None }
+    if line[2] != "HTTP/1.1" && line[2] != "HTTP/1.0" { return .None }
+    let old = line[2] == "HTTP/1.0"
+    let .Some(h) = read_head(raw[eol + 2..end + 2]) else { return .None }
+    if old && h.chunked { return .None }
+    let target = line[1].clone()
+    // "http://host/path" is allowed too.
+    if target.starts_with("http://") {
+        let rest = target[7..target.len()]
+        let slash = find_bytes(std.bytes.of_str(rest), b"/", 0) ?? rest.len()
+        target = rest[slash..rest.len()].clone()
+    }
+    let stop = find_bytes(std.bytes.of_str(target), b"#", 0) ?? target.len()
+    let mark = find_bytes(std.bytes.of_str(target[0..stop]), b"?", 0) ?? stop
+    let path = target[0..mark].clone()
+    if path.len() == 0 { path = "/" }
+    .Some(Start {
+        method: line[0].clone(),
+        path: path,
+        query: if mark < stop { target[mark + 1..stop].clone() } else { "" },
+        link: if h.close || old && !h.keep { .Close } else if old { .Agreed } else { .Keep },
+        head: h,
+        end: end + 4,
+    })
+}
+
+/// Reads the first request in `raw`. After `Partial`, call again with the same bytes and more
+/// after them, and the same `p`, once there are `p.need` of them; after anything else `p` can't be
+/// used any more.
+fn parse_request(raw: [u8], mut p: Progress) -> Parsed {
+    if p.start is .None {
+        // Some clients send an empty line between requests.
+        let from: u64 = 0
+        while from + 2 <= raw.len && raw[from] == 13 && raw[from + 1] == 10 { from = from + 2 }
+        let found = p.find_empty_line(raw, from)
+        if (found ?? raw.len) > MAX_HEAD { return broken(431, "Request headers too large") }
+        let .Some(end) = found else { return .Partial { head: false, expects: false } }
+        let .Some(start) = read_start(raw, from, end) else { return broken(400, "Bad request") }
+        p.at = start.end
+        p.scanned = 0
+        p.start = .Some(start)
+    }
+    let .Some(start) = p.start else { return broken(400, "Bad request") }
+    let used = start.end
+    let body: Vec<u8> = []
+    if start.head.chunked {
+        match read_chunks(raw, mut p) {
+            .More => return .Partial { head: true, expects: start.head.expects },
+            .Bad => return broken(400, "Bad request"),
+            .Long => return broken(413, "Request body too large"),
+            .Done { end } => {
+                body = std.mem.replace(mut p.body, [])
+                used = end
+            },
+        }
+    } else if start.head.length is .Some(n) {
+        if n > MAX_BODY { return broken(413, "Request body too large") }
+        used = start.end + n
+        if raw.len < used {
+            p.need = used
+            return .Partial { head: true, expects: start.head.expects }
+        }
+        body = raw[start.end..used].to_vec()
+    }
+    .Whole {
+        request: Request { method: start.method.clone(), path: start.path.clone(), query: start.query.clone(), body: move body },
+        link: start.link,
+        used: used,
+    }
+}
+
+fn reason(status: u32) -> str {
+    if status == 200 { return "OK" }
+    if status == 400 { return "Bad Request" }
+    if status == 403 { return "Forbidden" }
+    if status == 404 { return "Not Found" }
+    if status == 408 { return "Request Timeout" }
+    if status == 413 { return "Payload Too Large" }
+    if status == 431 { return "Request Header Fields Too Large" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 503 { return "Service Unavailable" }
+    "Unknown"
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A time as HTTP writes it: "Sat, 26 Dec 2026 02:51:38 GMT".
+fn http_date(t: std.time.Timestamp) -> str {
+    let d = std.time.utc(t)
+    let day = "${std.time.weekday_short(std.time.weekday(d.date))}, ${two(d.date.day.to_u64())} ${std.time.month_short(d.date.month)} ${d.date.year}"
+    "$day ${two(d.time.hour.to_u64())}:${two(d.time.minute.to_u64())}:${two(d.time.second.to_u64())} GMT"
+}
+
+/// Appends the reply as it goes over the wire. The answer to a HEAD request has no body.
+fn push_reply(mut out: std.bytes.Bytes, r: Reply, cors: Option<str>, link: Link, bodyless: bool) needs { std.sys.Clock } {
+    out.reserve(r.body.len() + 256)
+    out.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\ncontent-type: ${r.kind}\r\n")
+    if r.ttl is .Some(ttl) { out.push_str("cache-control: public, max-age=$ttl\r\n") }
+    if cors is .Some(origins) { out.push_str("access-control-allow-origin: $origins\r\n") }
+    out.push_str("date: ${http_date(std.sys.Clock.wall())}\r\n")
+    match link {
+        .Close => out.push_str("connection: close\r\n"),
+        .Keep => (),
+        .Agreed => out.push_str("connection: keep-alive\r\n"),
+    }
+    out.push_str("content-length: ${r.body.len()}\r\n\r\n")
+    if !bodyless { out.push_bytes(r.body.view_of()) }
+}

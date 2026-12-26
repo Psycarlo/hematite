@@ -1,0 +1,695 @@
+// The connections of the REST, Electrum and metrics servers: a few threads, each with an event queue.
+namespace hematite
+
+/// The most answers to the requests in one array, in bytes. The rest are refused.
+const MAX_ANSWERS: u64 = 16777216
+
+/// The most news a client may leave unread, in bytes.
+const MAX_UNREAD: u64 = 4194304
+
+/// How long subscribers are told news before others get their turn, in nanoseconds.
+const LOOK_NS: u64 = 20000000
+
+/// What the queue looks out for on a connection.
+@derive(Copy, Eq)
+enum Watch { Nothing, Input, Room }
+
+struct Conn {
+    /// Tells this connection from others that had the same descriptor.
+    serial: u64,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    progress: Progress,
+    /// How much of `outbox` is written.
+    sent: u64,
+    /// How many bytes of news were added since `outbox` was last empty.
+    news: u64,
+    /// When the connection last got into another state or got rid of some bytes, in nanoseconds.
+    since: u64,
+    /// The headers of the request in `inbox` are complete.
+    body: bool,
+    /// The client was told to go ahead with the body.
+    continued: bool,
+    /// `inbox` may have another whole request, for when it's this connection's turn again.
+    more: bool,
+    /// `again` has it.
+    queued: bool,
+    /// A request that a helper thread has to answer, until the thread gets it.
+    errand: Option<Order>,
+    /// A helper thread works on the reply; this is what happens to the connection after it.
+    waiting: Option<Link>,
+    /// Closes after `outbox` is written.
+    last: bool,
+    /// Everything is written; what still arrives is thrown away, so that the client gets to read
+    /// the reply before the connection breaks.
+    drained: bool,
+    /// The client sends nothing more.
+    ended: bool,
+    watch: Watch,
+    /// The client speaks the Electrum protocol, not HTTP.
+    electrum: bool,
+    talk: Talk,
+}
+
+fn Conn.new(serial: u64, now: u64, electrum: bool) -> Conn {
+    Conn {
+        serial: serial,
+        inbox: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        progress: Progress.new(),
+        sent: 0,
+        news: 0,
+        since: now,
+        body: false,
+        continued: false,
+        more: false,
+        queued: false,
+        errand: .None,
+        waiting: .None,
+        last: false,
+        drained: false,
+        ended: false,
+        watch: .Nothing,
+        electrum: electrum,
+        talk: Talk.new(),
+    }
+}
+
+/// How long the connection may stay in its state, in seconds. Idle ones leave earlier when others
+/// are waiting to get in, so when it is `full`.
+fn Conn.patience(c: Conn, full: bool) -> u64 {
+    if c.waiting is .Some(_) { return 300 }
+    if c.drained { return 5 }
+    if c.outbox.len() > 0 { return 60 }
+    if c.electrum {
+        if c.inbox.len() > 0 { return 60 }
+        if c.talk.subscribed() { return 3600 }
+        return if full { 5 } else { 600 }
+    }
+    if c.inbox.len() == 0 { return if full { 5 } else { 120 } }
+    if c.body { 30 } else { 10 }
+}
+
+/// How much memory the connection's buffers take.
+fn Conn.size(c: Conn) -> u64 { c.inbox.cap() + c.outbox.cap() + c.progress.body.len() + c.talk.size() }
+
+@derive(Copy)
+enum Step { Some { n: u64 }, Later, Failed }
+
+fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Later,
+        .Other(code) => if code == std.os.EINTR { .Later } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+fn close_raw(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// Reads once. `Some` with 0 when the client sends nothing more.
+fn read_once(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try { .Some(std.sys.Net.recv_upto(f, mut into, READ_BYTES)?) } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Writes the rest of `outbox`. `Later` when the socket is full before the end.
+fn Conn.write_out(mut c: Conn, fd: i32, now: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let done: Step = loop {
+        if c.sent == c.outbox.len() { break .Some(c.sent) }
+        let put: Step = try { .Some(std.sys.Net.send_from(f, c.outbox, c.sent)?) } catch { err => step_of(err) }
+        match put {
+            .Some(n) => {
+                c.sent = c.sent + n
+                c.since = now
+            },
+            .Later => break .Later,
+            .Failed => break .Failed,
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    done
+}
+
+/// Deals with the first request in `inbox` when it is whole. False when there is nothing to write.
+fn Conn.take_one(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if c.electrum { return c.take_call(fd, mut w, live, now) }
+    if c.inbox.len() == 0 || c.inbox.len() < c.progress.need { return false }
+    match parse_request(c.inbox.view_of(), mut c.progress) {
+        .Partial { head, expects } => {
+            if head && !c.body {
+                c.body = true
+                c.since = now
+            }
+            if !expects || c.continued { return false }
+            c.continued = true
+            c.outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+        },
+        .Broken { status, message } => {
+            c.last = true
+            c.inbox.clear()
+            push_reply(mut c.outbox, text_reply(status, message, .None), w.site.cors, .Close, false)
+        },
+        .Whole { request, link, used } => {
+            c.inbox.consume(used)
+            c.progress = Progress.new()
+            c.body = false
+            c.continued = false
+            c.last = link == .Close
+            let .Some(r) = w.answer(live, request) else {
+                c.errand = .Some(.Http { request: request })
+                c.waiting = .Some(link)
+                c.since = now
+                return false
+            }
+            push_reply(mut c.outbox, r, w.site.cors, link, request.method == "HEAD")
+        },
+    }
+    true
+}
+
+/// Answers the next request of an Electrum client. False when that has to wait.
+fn Conn.take_call(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if c.waiting is .Some(_) { return false }
+    if c.talk.at == c.talk.calls.len() { return c.take_line(now) }
+    let raw = std.mem.replace(mut c.talk.calls[c.talk.at], [])
+    c.talk.at = c.talk.at + 1
+    match parse_call(raw) {
+        .Nonsense { id } => c.say(fault_text(id, Fault { code: -32600, message: "invalid request" })),
+        .Asked { call } => {
+            if c.talk.answers.len() > MAX_ANSWERS {
+                c.say(fault_text(call.id, Fault { code: 1, message: "response too large" }))
+            } else if call.is_errand() {
+                c.errand = .Some(.Electrum { call: call })
+                c.waiting = .Some(.Keep)
+                c.since = now
+                return false
+            } else {
+                c.say(c.talk.answer(fd, mut w, live, call))
+            }
+        },
+    }
+    true
+}
+
+/// Finds the requests in the next line. False when there is no whole line, or the client is not one
+/// to talk to.
+fn Conn.take_line(mut c: Conn, now: u64) -> bool {
+    let end = find_bytes(c.inbox.view_of(), b"\n", c.talk.scanned) ?? c.inbox.len()
+    if end > MAX_LINE {
+        c.inbox.clear()
+        c.last = true
+        c.say(fault_text(b"null", Fault { code: -32600, message: "request too large" }))
+        return true
+    }
+    if end == c.inbox.len() {
+        c.talk.scanned = end
+        return false
+    }
+    let line = parse_line(trimmed(c.inbox.view_of(), 0, end))
+    c.inbox.consume(end + 1)
+    c.talk.scanned = 0
+    c.since = now
+    match line {
+        .Noise => {
+            c.inbox.clear()
+            c.ended = true
+            return false
+        },
+        .Garbled => c.say(fault_text(b"null", Fault { code: -32700, message: "parse error" })),
+        .Requests { calls, batch } => {
+            if calls.len() == 0 { c.outbox.push_str("[]\n") }
+            c.talk.batch = batch && calls.len() > 0
+            c.talk.calls = calls
+            c.talk.at = 0
+        },
+    }
+    true
+}
+
+/// Sends the answer to the last request that was taken, or keeps it until those that came with it
+/// are answered too.
+fn Conn.say(mut c: Conn, answer: std.bytes.Bytes) {
+    if !c.talk.batch {
+        c.outbox.push_bytes(answer.view_of())
+        c.outbox.push_byte('\n')
+        return
+    }
+    c.talk.answers.push_byte(if c.talk.answers.len() == 0 { '[' } else { ',' })
+    c.talk.answers.push_bytes(answer.view_of())
+    if c.talk.at < c.talk.calls.len() { return }
+    c.outbox.push_bytes(c.talk.answers.view_of())
+    c.outbox.push_str("]\n")
+    c.outbox.push_bytes(c.talk.later.view_of())
+    c.talk.batch = false
+    c.talk.answers = std.bytes.Bytes.new()
+    c.talk.later = std.bytes.Bytes.new()
+}
+
+/// Sends a message that the client didn't ask for just now. False when it leaves too many unread.
+fn Conn.tell(mut c: Conn, news: std.bytes.Bytes) -> bool {
+    if c.last { return true }
+    // A big answer that is still on its way is no reason to give up on the client.
+    if c.news > MAX_UNREAD { return false }
+    c.news = c.news + news.len()
+    if c.talk.batch { c.talk.later.push_bytes(news.view_of()) } else { c.outbox.push_bytes(news.view_of()) }
+    true
+}
+
+/// Sends what a helper thread answered.
+fn Conn.finish(mut c: Conn, r: Reply, cors: Option<str>, now: u64) needs { std.sys.Clock } {
+    let .Some(link) = c.waiting else { return }
+    c.waiting = .None
+    c.since = now
+    if c.electrum { c.say(r.body) } else { push_reply(mut c.outbox, r, cors, link, false) }
+}
+
+/// Writes and answers until the connection has to wait, or its turn is over. False when the
+/// connection is.
+fn Conn.drive(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    c.more = false
+    let start = std.sys.Clock.now()
+    loop (answered: u64 = 0) {
+        if c.outbox.len() > 0 {
+            match c.write_out(fd, now) {
+                .Some(_) => {
+                    // A big reply doesn't keep its memory.
+                    if c.outbox.cap() > MAX_HEAD { c.outbox = std.bytes.Bytes.new() } else { c.outbox.clear() }
+                    c.sent = 0
+                    c.news = c.talk.later.len()
+                },
+                .Later => return true,
+                .Failed => return false,
+            }
+            if c.last {
+                if c.ended { return false }
+                let f = std.os.from_raw(fd)
+                std.sys.Net.shutdown_write(f) ?? ()
+                let _ = std.os.into_raw(move f)
+                c.inbox.clear()
+                c.drained = true
+                return true
+            }
+        }
+        if answered == TURN || (answered > 0 && std.sys.Clock.now() > start + TURN_NS) {
+            c.more = true
+            return true
+        }
+        if !c.take_one(fd, mut w, live, now) { return c.waiting is .Some(_) || !c.ended }
+        continue(answered + 1)
+    }
+}
+
+/// Reads what the client sent, if that is what the connection waits for, and goes on from there.
+/// False when the connection is over.
+fn Conn.on_event(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    if c.watch == .Input {
+        let fresh = c.inbox.len() == 0
+        match read_once(fd, mut c.inbox) {
+            .Some(n) => {
+                if n == 0 { c.ended = true }
+                if c.drained {
+                    c.inbox.clear()
+                    return !c.ended
+                }
+                if fresh { c.since = now }
+            },
+            .Later => return true,
+            .Failed => return false,
+        }
+    }
+    c.drive(fd, mut w, live, now)
+}
+
+/// A request that bitcoind has a part in.
+pub enum Order { Http { request: Request }, Electrum { call: Call } }
+
+/// An order on its way to a helper thread.
+pub struct Job {
+    /// Which server thread wants the reply, and for which of its connections.
+    server: u64,
+    fd: i32,
+    serial: u64,
+    order: Order,
+    waker: std.sys.Waker,
+}
+
+/// The reply to a `Job`.
+pub struct Done { server: u64, fd: i32, serial: u64, reply: Reply }
+
+/// Undoes a job that no helper thread gets.
+pub fn drop_job(move j: Job) -> Order {
+    let Job { server: _, fd: _, serial: _, order, waker } = move j
+    std.sys.Waker.release(move waker)
+    order
+}
+
+/// Wakes the threads that have subscribers to tell.
+pub fn wake_all(ears: std.sync.Mutex<Vec<std.sys.Waker>>) {
+    ears.with { all =>
+        for i in 0..all.len() { std.sys.Waker.wake(all[i]) }
+    }
+}
+
+/// Answers the requests that bitcoind has a part in, so that it can't hold up the others.
+pub fn run_errands(jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while true {
+        match std.sync.Channel.recv_timeout(jobs, 5 * SECOND) {
+            .Ok(job) => {
+                let Job { server, fd, serial, order, waker } = move job
+                let reply = match order {
+                    .Http { request } => w.run_errand(mut r, live, request),
+                    .Electrum { call } => json_reply(w.run_call(mut r, live, call), 0),
+                }
+                done.with { all => all.push(Done { server: server, fd: fd, serial: serial, reply: reply }) }
+                std.sys.Waker.wake(waker)
+                std.sys.Waker.release(move waker)
+                // It may have brought a new transaction.
+                wake_all(ears)
+            },
+            // Lets go of index files that are gone from the index.
+            .Err(.Timeout) => w.refresh(live),
+            .Err(.Closed) => return,
+        }
+    }
+}
+
+/// The connections of one server thread.
+struct Lounge {
+    /// The number of the thread.
+    server: u64,
+    conns: Map<i32, Conn>,
+    /// Those that have `more`.
+    again: Vec<i32>,
+    /// How many there were so far.
+    count: u64,
+    /// The sum of the connections' sizes.
+    held: u64,
+    /// How many connections it may hold.
+    most: u64,
+    /// No more connections are accepted for now.
+    full: bool,
+    /// Its clients speak the Electrum protocol.
+    electrum: bool,
+    /// A buffer for the next connection that needs one. Idle ones have none.
+    spare: std.bytes.Bytes,
+}
+
+/// Has the queue look out for `want`. False when it can't.
+fn Conn.watch_for(mut c: Conn, fd: i32, mut poll: std.sys.Poller, want: Watch) -> bool needs { std.sys.Poll } {
+    if c.watch == want { return true }
+    let token = std.sys.Token { raw: fd.to_u64() }
+    let interest = std.sys.Interest.of(if want == .Room { .Writable } else { .Readable })
+    try {
+        if want == .Nothing {
+            std.sys.Poll.deregister(mut poll, fd)?
+        } else if c.watch == .Nothing {
+            std.sys.Poll.register(mut poll, fd, token, interest)?
+        } else {
+            std.sys.Poll.modify(mut poll, fd, token, interest)?
+        }
+        c.watch = want
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn Lounge.take(mut g: Lounge, fd: i32) -> Option<Conn> {
+    let .Some(c) = g.conns.remove(fd) else { return .None }
+    g.held = g.held - c.size()
+    if c.inbox.cap() == 0 { std.mem.swap(mut c.inbox, mut g.spare) }
+    .Some(c)
+}
+
+/// Gives a connection back, to wait for what comes next, or closes it when it isn't `open`.
+fn Lounge.put(mut g: Lounge, mut poll: std.sys.Poller, mut subs: Subs, fd: i32, move c: Conn, open: bool) needs { std.sys.Net, std.sys.Poll } {
+    if c.inbox.len() == 0 {
+        // The buffer goes on to the next one, unless it has grown.
+        let buffer = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
+        if buffer.cap() <= 2 * READ_BYTES { g.spare = buffer }
+    }
+    if c.outbox.len() == 0 { c.outbox = std.bytes.Bytes.new() }
+    let want: Watch = if c.outbox.len() > 0 { .Room } else if c.waiting is .Some(_) { .Nothing } else { .Input }
+    if !open || !c.watch_for(fd, mut poll, want) {
+        c.watch_for(fd, mut poll, .Nothing)
+        c.talk.leave_all(fd, mut subs)
+        close_raw(fd)
+        return
+    }
+    if c.more && !c.queued {
+        c.queued = true
+        g.again.push(fd)
+    }
+    g.held = g.held + c.size()
+    g.conns.insert(fd, move c)
+}
+
+/// Sends the connection's errand to the helper threads.
+fn Lounge.hand_over(g: Lounge, jobs: std.sync.Channel<Job>, waker: std.sys.Waker, fd: i32, mut c: Conn, cors: Option<str>) needs { std.sys.Clock } {
+    let .Some(order) = std.mem.replace(mut c.errand, .None) else { return }
+    let job = Job { server: g.server, fd: fd, serial: c.serial, order: order, waker: std.sys.Waker.share(waker) }
+    match std.sync.Channel.try_send(jobs, move job) {
+        .Ok(_) => (),
+        .Err(e) => {
+            let order = match move e {
+                .Full { item } => drop_job(move item),
+                .Closed { item } => drop_job(move item),
+            }
+            let complaint = "Too many requests are waiting for bitcoind"
+            let link = c.waiting ?? .Close
+            c.waiting = .None
+            match order {
+                .Http { .. } => push_reply(mut c.outbox, text_reply(503, complaint, .None), cors, link, false),
+                .Electrum { call } => {
+                    c.say(fault_text(call.id, trouble(complaint)))
+                    // There may be more requests from the same line.
+                    c.more = true
+                },
+            }
+        },
+    }
+}
+
+/// Accepts every waiting connection there is room for.
+fn Lounge.accept_all(mut g: Lounge, mut poll: std.sys.Poller, mut subs: Subs, listener: i32, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let l = std.os.from_raw(listener)
+    loop {
+        if g.conns.len() >= g.most {
+            g.full = true
+            break
+        }
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch {
+            err => {
+                match err.kind {
+                    .WouldBlock => (),
+                    // The client is gone already, or a signal came.
+                    .Other(code) => if code == std.os.ECONNABORTED || code == std.os.EINTR { continue } else { g.full = true },
+                    // Out of descriptors, for example.
+                    _ => g.full = true,
+                }
+                .None
+            },
+        }
+        let .Some(client) = move next else { break }
+        let fd = std.os.into_raw(move client)
+        g.count = g.count + 1
+        g.put(mut poll, mut subs, fd, Conn.new(g.count, now, g.electrum), true)
+    }
+    let _ = std.os.into_raw(move l)
+    if g.full { std.sys.Poll.deregister(mut poll, listener) ?? () }
+}
+
+/// Closes the connections that ran out of time.
+fn Lounge.sweep(mut g: Lounge, mut poll: std.sys.Poller, mut subs: Subs, cors: Option<str>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let late: Vec<i32> = []
+    for fd in g.conns.keys_view() {
+        if g.conns.get_view(fd) is .Some(c) {
+            if now > c.since + c.patience(g.full) * SECOND { late.push(fd) }
+        }
+    }
+    for fd in late {
+        let .Some(c) = g.take(fd) else { continue }
+        if c.electrum {
+            // The protocol has no words for this.
+        } else if c.waiting is .Some(_) {
+            push_reply(mut c.outbox, text_reply(503, "bitcoind doesn't answer", .None), cors, .Close, false)
+        } else if c.body && c.outbox.len() == 0 && !c.drained {
+            push_reply(mut c.outbox, text_reply(408, "Request timeout", .None), cors, .Close, false)
+        }
+        if c.sent == 0 { c.write_out(fd, now) }
+        g.put(mut poll, mut subs, fd, move c, false)
+    }
+}
+
+/// Closes connections until the others take no more memory than they may, those first that take the
+/// most, and of several like that the one that has been waiting for longest.
+fn Lounge.make_room(mut g: Lounge, mut poll: std.sys.Poller, mut subs: Subs) needs { std.sys.Net, std.sys.Poll } {
+    while g.held > MAX_HELD {
+        let worst: Option<(u64, u64, i32)> = .None
+        for fd in g.conns.keys_view() {
+            if g.conns.get_view(fd) is .Some(c) {
+                let size = c.size()
+                if size == 0 { continue }
+                if worst is .Some((most, since, _)) {
+                    if size < most || (size == most && c.since >= since) { continue }
+                }
+                worst = .Some((size, c.since, fd))
+            }
+        }
+        let .Some((_, _, fd)) = worst else { return }
+        let .Some(c) = g.take(fd) else { return }
+        g.put(mut poll, mut subs, fd, move c, false)
+    }
+}
+
+/// The replies for server thread `server`.
+fn take_done(done: std.sync.Mutex<Vec<Done>>, server: u64) -> Vec<Done> {
+    done.with { all =>
+        let mine: Vec<Done> = []
+        let rest: Vec<Done> = []
+        for d in move std.mem.replace(mut all, []) {
+            if d.server == server { mine.push(move d) } else { rest.push(move d) }
+        }
+        all = move rest
+        move mine
+    }
+}
+
+/// Sends news to a subscriber, about the block `tip` if there is one, and goes on with its requests.
+fn Lounge.tell(mut g: Lounge, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, waker: std.sys.Waker, mut w: Worker, live: std.sync.Mutex<Live>, fd: i32, tip: Option<Id>, news: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(c) = g.take(fd) else { return }
+    if tip is .Some(_) { c.talk.tip = tip }
+    let open = c.tell(news) && (c.more || c.drive(fd, mut w, live, now))
+    g.hand_over(jobs, waker, fd, mut c, .None)
+    g.put(mut poll, mut w.subs, fd, move c, open)
+}
+
+/// Tells the subscribers what is new, for as long as `LOOK_NS`. What is left stays in `w.subs`.
+fn Lounge.spread_news(mut g: Lounge, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, waker: std.sys.Waker, mut w: Worker, live: std.sync.Mutex<Live>, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !w.refresh(live) { return }
+    w.subs.read_log(live)
+    if w.ix.version != w.subs.version {
+        // Answering requests on the way can bring in the next version.
+        w.subs.version = w.ix.version
+        let tip = w.ix.tip_id()
+        let news = tip_news(w.ix)
+        let behind: Vec<i32> = []
+        for fd in g.conns.keys_view() {
+            if g.conns.get_view(fd) is .Some(c) {
+                if c.talk.tip is .Some(known) {
+                    if known != tip { behind.push(fd) }
+                }
+            }
+        }
+        for fd in behind {
+            g.tell(mut poll, jobs, waker, mut w, live, fd, .Some(tip), news, now)
+        }
+    }
+    let start = std.sys.Clock.now()
+    loop (looked: u64 = 0) {
+        let .Some(at) = w.subs.next_due() else { return }
+        if looked > 0 && std.sys.Clock.now() > start + LOOK_NS { return }
+        let script = w.subs.all[at].script
+        let status = try { w.status(live, script)? } catch {
+            Stale {} => return,
+            // The history got too long.
+            Fault { .. } => {
+                w.subs.settle(at)
+                for fd in w.subs.all[at].fds.clone() {
+                    let .Some(c) = g.take(fd) else { continue }
+                    g.put(mut poll, mut w.subs, fd, move c, false)
+                }
+                continue(looked + 1)
+            },
+        }
+        w.subs.settle(at)
+        if status == w.subs.all[at].status && !w.subs.all[at].split { continue(looked + 1) }
+        w.subs.all[at].status = status
+        w.subs.all[at].split = false
+        let news = status_news(script, status)
+        for fd in w.subs.all[at].fds.clone() { g.tell(mut poll, jobs, waker, mut w, live, fd, .None, news, now) }
+        continue(looked + 1)
+    }
+}
+
+/// Accepts from `listener`, a nonblocking socket, and answers requests until waiting fails.
+/// `server` is this thread's number; requests that bitcoind has a part in go to `jobs`, and their
+/// replies come back in `done`. A thread with subscribers puts its waker in `ears`. It holds `most` connections at a time.
+pub fn serve(listener: i32, server: u64, most: u64, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, mut w: Worker, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: HELPER })?
+    defer { std.sys.Waker.release(move waker) }
+    let accepting = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, accepting)?
+    let cors = w.site.cors.clone()
+    let electrum = w.site.serves == .Electrum
+    if electrum { ears.with { all => all.push(std.sys.Waker.share(waker)) } }
+    let g = Lounge { server: server, conns: Map.new(), again: [], count: 0, held: 0, most: most, full: false, electrum: electrum, spare: std.bytes.Bytes.new() }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let swept = std.sys.Clock.now()
+    while true {
+        ready.clear()
+        try { std.sys.Poll.wait(mut poll, mut ready, .Some((if g.again.len() > 0 || w.subs.next_due() is .Some(_) { 0 } else { SECOND })))? } catch {
+            err => {
+                if step_of(err) is .Failed { fail err }
+                0u64
+            },
+        }
+        let now = std.sys.Clock.now()
+        for fd in move std.mem.replace(mut g.again, []) {
+            let .Some(c) = g.take(fd) else { continue }
+            c.queued = false
+            // The descriptor can be another connection's by now.
+            let open = !c.more || c.drive(fd, mut w, live, now)
+            g.hand_over(jobs, waker, fd, mut c, cors)
+            g.put(mut poll, mut w.subs, fd, move c, open)
+        }
+        let woken = false
+        for i in 0..ready.len() {
+            let token = ready[i].token.raw
+            if token == LISTENER {
+                g.accept_all(mut poll, mut w.subs, listener, now)
+            } else if token == HELPER {
+                woken = true
+                for d in move take_done(done, server) {
+                    let .Some(c) = g.take(d.fd) else { continue }
+                    let open = true
+                    if c.serial == d.serial && c.waiting is .Some(_) {
+                        c.finish(d.reply, cors, now)
+                        open = c.drive(d.fd, mut w, live, now)
+                        g.hand_over(jobs, waker, d.fd, mut c, cors)
+                    }
+                    g.put(mut poll, mut w.subs, d.fd, move c, open)
+                }
+            } else {
+                let fd = token.to_i32()
+                if g.conns.get_view(fd) is .Some(c) {
+                    // It has its turn in the next round.
+                    if c.more { continue }
+                }
+                let .Some(c) = g.take(fd) else { continue }
+                let open = c.on_event(fd, mut w, live, now)
+                g.hand_over(jobs, waker, fd, mut c, cors)
+                g.put(mut poll, mut w.subs, fd, move c, open)
+            }
+        }
+        let second = now > swept + SECOND
+        if electrum && (woken || second || w.subs.next_due() is .Some(_)) { g.spread_news(mut poll, jobs, waker, mut w, live, now) }
+        g.make_room(mut poll, mut w.subs)
+        if second {
+            swept = now
+            g.sweep(mut poll, mut w.subs, cors, now)
+            // Lets go of index files that are gone from the index.
+            w.refresh(live)
+            if g.full && g.conns.len() < g.most {
+                std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, accepting)?
+                g.full = false
+            }
+        }
+    }
+}

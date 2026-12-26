@@ -1,0 +1,169 @@
+namespace hematite
+
+/// A bitcoind that knows `blocks`, of which the first `len` are its chain.
+struct FakeNode {
+    blocks: Vec<Vec<u8>>,
+    len: u64,
+    /// How many calls for a block's hash it refuses before it answers one.
+    refusals: u64,
+    /// Stop when the client is gone.
+    quit: bool,
+}
+
+priv fn FakeNode.hash_of(node: FakeNode, height: u64) -> str { hash_text(sha256d(node.blocks[height][0..HEADER_LEN])) }
+
+/// What follows "result" and "error" in the answer to one call.
+priv fn fake_result(mut node: FakeNode, call: std.json.Cursor) -> str fails { std.json.Bad } {
+    let method = call.field("method")?.as_str()?
+    if method == "getblockcount" { return "\"result\":${node.len - 1},\"error\":null" }
+    if method == "getbestblockhash" { return "\"result\":\"${node.hash_of(node.len - 1)}\",\"error\":null" }
+    if method == "getrawmempool" { return "\"result\":[],\"error\":null" }
+    let params = call.field("params")?
+    let .Some(first) = params.next_elem()? else { return "\"result\":null,\"error\":{\"code\":-1,\"message\":\"no parameters\"}" }
+    if method == "getblockhash" {
+        let height = first.as_u64()?
+        if node.refusals > 0 {
+            node.refusals = node.refusals - 1
+            return "\"result\":null,\"error\":{\"code\":-28,\"message\":\"Loading\"}"
+        }
+        if height >= node.len { return "\"result\":null,\"error\":{\"code\":-8,\"message\":\"Block height out of range\"}" }
+        return "\"result\":\"${node.hash_of(height)}\",\"error\":null"
+    }
+    if method == "getblock" {
+        let hash = first.as_str()?
+        for i in 0..node.len {
+            if node.hash_of(i) == hash { return "\"result\":\"${hex_text(node.blocks[i])}\",\"error\":null" }
+        }
+    }
+    "\"result\":null,\"error\":{\"code\":-1,\"message\":\"unknown\"}"
+}
+
+priv fn fake_answer(mut node: FakeNode, body: [u8]) -> str {
+    try {
+        let c = std.json.Cursor.new(body)
+        if body[0] != 91 { return "{${fake_result(mut node, c)?},\"id\":0}" }
+        let all = "["
+        while c.next_elem()? is .Some(one) {
+            if all.len() > 1 { all = "$all," }
+            all = "$all{${fake_result(mut node, one)?},\"id\":0}"
+        }
+        "$all]"
+    } catch { std.json.Bad { .. } => "" }
+}
+
+/// Answers one client after the other.
+priv fn run_fake(listener: i32, state: std.sync.Mutex<FakeNode>) needs { std.sys.Net, std.sys.Clock } {
+    let l = std.os.from_raw(listener)
+    while !state.with({ n => n.quit }) {
+        let client = try { std.sys.Net.accept(l)? } catch { std.sys.IoError { .. } => break }
+        let fd = std.os.into_raw(move client)
+        let inbox = std.bytes.Bytes.new()
+        let p = Progress.new()
+        while read_once(fd, mut inbox) is .Some(n) {
+            if n == 0 { break }
+            if inbox.len() < p.need { continue }
+            let .Whole { request, used, .. } = parse_request(inbox.view_of(), mut p) else { continue }
+            inbox.consume(used)
+            p = Progress.new()
+            let text = state.with { n => fake_answer(mut n, request.body) }
+            let c = Conn.new(0, 0, false)
+            push_reply(mut c.outbox, text_reply(200, text, .None), .None, .Keep, false)
+            c.write_out(fd, 0)
+        }
+        close_raw(fd)
+    }
+    std.sys.Net.close_quiet(move l)
+}
+
+/// `n` blocks with a coinbase each.
+priv fn long_chain(n: u32) -> Vec<Vec<u8>> {
+    let blocks: Vec<Vec<u8>> = []
+    let prev: [u8; 32] = [0; 32]
+    for i in 0..n {
+        blocks.push(make_block(i, prev, [make_coinbase(i, 50, 0x61)]))
+        prev = sha256d(blocks[i.to_u64()][0..HEADER_LEN])
+    }
+    blocks
+}
+
+/// How many blocks requests are answered from.
+priv fn shown_blocks(live: std.sync.Mutex<Live>) -> u32 {
+    live.with { l =>
+        let n: u32 = 0
+        for s in l.cat.segments { n = s.from + s.blocks }
+        n
+    }
+}
+
+/// The message or code of bitcoind's refusal, or "ok".
+priv fn follow_text(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    try {
+        while catch_up(mut st, mut r, live)? {}
+        "ok"
+    } catch {
+        RpcError.Down { message } => message,
+        RpcError.Refused { code, message: _ } => "refused $code",
+        _ => ?,
+    }
+}
+
+/// What each step gave: the text of `follow_text`, the blocks shown, the blocks kept.
+priv fn follow_story(addr: std.sys.SocketAddr, state: std.sync.Mutex<FakeNode>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    let r = Rpc.new(addr, .Given { text: "a:b" })
+    defer { r.disconnect() }
+    let st = open_store("/ix")?
+    defer { st.close() }
+    let live = std.sync.Mutex.new(Live.new(st.cat)?)
+    defer { let _ = std.sync.Mutex.into_inner(move live) }
+    let seen: Vec<str> = []
+
+    let first = follow_text(mut st, mut r, live)?
+    seen.push("$first ${shown_blocks(live)}")
+
+    // One block less, as after `invalidateblock`: shown as well, not only stored.
+    state.with { n => n.len = 119 }
+    let shorter = follow_text(mut st, mut r, live)?
+    seen.push("$shorter ${shown_blocks(live)}")
+
+    // Calls that are refused for another reason don't take blocks out.
+    state.with { n =>
+        n.len = 121
+        n.refusals = 3
+    }
+    let unsure = follow_text(mut st, mut r, live)?
+    seen.push("$unsure ${shown_blocks(live)} ${st.ix.height_count()}")
+    state.with { n => n.refusals = 0 }
+    let longer = follow_text(mut st, mut r, live)?
+    seen.push("$longer ${shown_blocks(live)}")
+
+    // bitcoind builds its index again.
+    state.with { n => n.len = 3 }
+    let far = follow_text(mut st, mut r, live)?
+    seen.push("$far ${shown_blocks(live)} ${st.ix.height_count()}")
+    seen
+}
+
+test "the index follows a chain that gets shorter, longer, and unsure" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
+        let listener = std.os.into_raw(move l)
+        let state = std.sync.Mutex.new(FakeNode { blocks: long_chain(130), len: 120, refusals: 0, quit: false })
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let seen: Vec<str> = []
+        scope {
+            let fake = fork { run_fake(listener, state) }
+            seen = try { follow_story(addr, state)? } catch { _ => ["failed"] }
+            state.with { n => n.quit = true }
+            // Wakes `accept`, should the fake wait there.
+            try { std.sys.Net.close_quiet(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => () }
+            std.tasks.Task.join_ok(move fake)
+        }
+        assert seen.len() == 5
+        assert seen[0] == "ok 120"
+        assert seen[1] == "ok 119"
+        assert seen[2] == "refused -28 119 119"
+        assert seen[3] == "ok 121"
+        assert seen[4].starts_with("bitcoind has fewer blocks") && seen[4].ends_with(" 121 121")
+    }
+}

@@ -1,0 +1,8 @@
+namespace hematite
+
+test "the pause between two looks at bitcoind" {
+    assert pause_after(1000) == POLL_NS
+    assert pause_after(500000000) == 2500000000
+    // Two minutes without an answer.
+    assert pause_after(120000000000) == MAX_PAUSE_NS
+}

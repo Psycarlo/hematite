@@ -1,0 +1,226 @@
+// The table file of one segment: every index row for a run of consecutive blocks.
+//
+// A segment never changes once written. Transactions have a global number, counted from the
+// genesis coinbase; rows refer to transactions by that number, so merging never rewrites rows.
+//
+//   header        64 bytes: magic, first height, blocks, first tx number, txs, spends, rows
+//   blocks       144 bytes each, by height: hash, header, where the raw block is
+//   txids         32 bytes each, by tx number
+//   offsets        4 bytes each, by tx number: where the tx starts in its block
+//   tx index      12 bytes each: first 8 bytes of the txid -> tx number
+//   block index   12 bytes each: first 8 bytes of the block hash -> height
+//   spends        16 bytes each: (tx number, output) -> (tx number, input)
+//   history       40 bytes each: script hash, tx number, input or output, value, spent output
+namespace hematite
+
+pub const SEGMENT_HEADER: u64 = 64
+pub const BLOCK_ROW: u64 = 144
+pub const TXID_ROW: u64 = 32
+pub const OFFSET_ROW: u64 = 4
+pub const KEY_ROW: u64 = 12
+pub const SPEND_ROW: u64 = 16
+pub const HISTORY_ROW: u64 = 40
+
+const SEGMENT_MAGIC: [u8; 8] = b"HEMATIT1"
+
+/// A file on disk that this program did not write, or that was cut short.
+pub struct Corrupt { what: str }
+
+/// What a segment holds and where each table starts in its file.
+@derive(Copy)
+pub struct Layout {
+    from: u32,
+    blocks: u32,
+    first_tx: u32,
+    txs: u32,
+    spends: u64,
+    rows: u64,
+    blocks_at: u64,
+    txids_at: u64,
+    offsets_at: u64,
+    tx_index_at: u64,
+    block_index_at: u64,
+    spends_at: u64,
+    rows_at: u64,
+    end: u64,
+}
+
+fn align8(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+pub fn Layout.new(from: u32, blocks: u32, first_tx: u32, txs: u32, spends: u64, rows: u64) -> Layout {
+    let txids_at = SEGMENT_HEADER + blocks.to_u64() * BLOCK_ROW
+    let offsets_at = txids_at + txs.to_u64() * TXID_ROW
+    let tx_index_at = align8(offsets_at + txs.to_u64() * OFFSET_ROW)
+    let block_index_at = align8(tx_index_at + txs.to_u64() * KEY_ROW)
+    let spends_at = align8(block_index_at + blocks.to_u64() * KEY_ROW)
+    let rows_at = spends_at + spends * SPEND_ROW
+    Layout {
+        from: from,
+        blocks: blocks,
+        first_tx: first_tx,
+        txs: txs,
+        spends: spends,
+        rows: rows,
+        blocks_at: SEGMENT_HEADER,
+        txids_at: txids_at,
+        offsets_at: offsets_at,
+        tx_index_at: tx_index_at,
+        block_index_at: block_index_at,
+        spends_at: spends_at,
+        rows_at: rows_at,
+        end: rows_at + rows * HISTORY_ROW,
+    }
+}
+
+pub fn Layout.push_header(l: Layout, mut out: std.bytes.Bytes) {
+    out.push_bytes(SEGMENT_MAGIC)
+    out.push_u32_le(l.from)
+    out.push_u32_le(l.blocks)
+    out.push_u32_le(l.first_tx)
+    out.push_u32_le(l.txs)
+    out.push_u64_le(l.spends)
+    out.push_u64_le(l.rows)
+    out.push_u64_le(l.end)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+}
+
+pub fn read_layout(raw: [u8]) -> Layout fails { Corrupt } {
+    if raw.len < SEGMENT_HEADER || !std.bytes.eq(raw[0..8], SEGMENT_MAGIC) {
+        fail Corrupt { what: "not a segment file" }
+    }
+    let l = Layout.new(
+        std.bytes.load_u32_le(raw, 8),
+        std.bytes.load_u32_le(raw, 12),
+        std.bytes.load_u32_le(raw, 16),
+        std.bytes.load_u32_le(raw, 20),
+        std.bytes.load_u64_le(raw, 24),
+        std.bytes.load_u64_le(raw, 32),
+    )
+    if l.end != raw.len || std.bytes.load_u64_le(raw, 40) != raw.len {
+        fail Corrupt { what: "segment file has the wrong length" }
+    }
+    l
+}
+
+/// One row of the block table, without the header bytes.
+@derive(Copy)
+pub struct BlockRow {
+    hash: [u8; 32],
+    first_tx: u32,
+    txs: u32,
+    /// The block file holding the raw block, and where in it.
+    file: u32,
+    size: u32,
+    at: u64,
+    weight: u32,
+}
+
+pub fn push_block_row(mut out: std.bytes.Bytes, b: BlockRow, header: [u8]) {
+    out.push_bytes(b.hash)
+    out.push_bytes(header)
+    out.push_u32_le(b.first_tx)
+    out.push_u32_le(b.txs)
+    out.push_u32_le(b.file)
+    out.push_u32_le(b.size)
+    out.push_u64_le(b.at)
+    out.push_u32_le(b.weight)
+    out.push_u32_le(0)
+}
+
+pub fn load32(raw: [u8], at: u64) -> [u8; 32] {
+    let v: [u8; 32] = [0; 32]
+    let from = raw[at..at + 32]
+    for i in 0..32 { v[i] = from[i] }
+    v
+}
+
+/// Decodes the block row at byte `at`.
+pub fn load_block_row(raw: [u8], at: u64) -> BlockRow {
+    BlockRow {
+        hash: load32(raw, at),
+        first_tx: std.bytes.load_u32_le(raw, at + 112),
+        txs: std.bytes.load_u32_le(raw, at + 116),
+        file: std.bytes.load_u32_le(raw, at + 120),
+        size: std.bytes.load_u32_le(raw, at + 124),
+        at: std.bytes.load_u64_le(raw, at + 128),
+        weight: std.bytes.load_u32_le(raw, at + 136),
+    }
+}
+
+/// The key that the hash tables sort by.
+pub fn hash_key(hash: [u8]) -> u64 { std.bytes.load_u64_le(hash, 0) }
+
+pub const SPEND_BIT: u32 = 0x80000000
+
+/// One change to a script's history: an output paying it, or an input spending such an output.
+@derive(Copy)
+pub struct HistoryRow {
+    /// The first 16 bytes of the script hash, big-endian.
+    hi: u64,
+    lo: u64,
+    tx: u32,
+    /// Output number, or input number with `SPEND_BIT`.
+    slot: u32,
+    value: u64,
+    /// For an input: the output it spends. Zero otherwise.
+    prev_tx: u32,
+    prev_vout: u32,
+}
+
+pub fn HistoryRow.is_spend(r: HistoryRow) -> bool { r.slot & SPEND_BIT != 0 }
+
+pub fn HistoryRow.index(r: HistoryRow) -> u32 { r.slot & 0x7fffffff }
+
+pub fn push_history_row(mut out: std.bytes.Bytes, r: HistoryRow) {
+    out.push_u64_le(r.hi)
+    out.push_u64_le(r.lo)
+    out.push_u32_le(r.tx)
+    out.push_u32_le(r.slot)
+    out.push_u64_le(r.value)
+    out.push_u32_le(r.prev_tx)
+    out.push_u32_le(r.prev_vout)
+}
+
+pub fn load_history_row(raw: [u8], at: u64) -> HistoryRow {
+    HistoryRow {
+        hi: std.bytes.load_u64_le(raw, at),
+        lo: std.bytes.load_u64_le(raw, at + 8),
+        tx: std.bytes.load_u32_le(raw, at + 16),
+        slot: std.bytes.load_u32_le(raw, at + 20),
+        value: std.bytes.load_u64_le(raw, at + 24),
+        prev_tx: std.bytes.load_u32_le(raw, at + 32),
+        prev_vout: std.bytes.load_u32_le(raw, at + 36),
+    }
+}
+
+/// Spends sort by this: the spent transaction's number, then the output.
+pub fn spend_key(tx: u32, vout: u32) -> u64 { (tx.to_u64() << 32) | vout.to_u64() }
+
+/// The first of `count` rows whose leading u64 is at least `key`.
+pub fn lower_bound(raw: [u8], at: u64, count: u64, stride: u64, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.load_u64_le(raw, at + mid * stride) < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The first history row at or after (`hi_key`, `lo_key`, `tx`).
+pub fn history_bound(raw: [u8], l: Layout, hi_key: u64, lo_key: u64, tx: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = l.rows
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = l.rows_at + mid * HISTORY_ROW
+        let a = std.bytes.load_u64_le(raw, at)
+        let less = if a != hi_key { a < hi_key } else {
+            let b = std.bytes.load_u64_le(raw, at + 8)
+            if b != lo_key { b < lo_key } else { std.bytes.load_u32_le(raw, at + 16) < tx }
+        }
+        if less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}

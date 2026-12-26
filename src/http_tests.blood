@@ -1,0 +1,124 @@
+namespace hematite
+
+/// What the parser makes of `raw`, as text.
+priv fn parsed_text(raw: str) -> str {
+    let p = Progress.new()
+    match parse_request(std.bytes.of_str(raw), mut p) {
+        .Partial { head, expects } => "partial $head $expects",
+        .Broken { status, message: _ } => "broken $status",
+        .Whole { request, link, used } => {
+            let end = if link == .Close { "close" } else if link == .Agreed { "agreed" } else { "keep" }
+            "${request.method} ${request.path} [${request.query}] [${std.text.from_utf8_lossy(request.body)}] $end [${raw[used..raw.len()]}]"
+        },
+    }
+}
+
+/// A GET request with these header lines.
+priv fn with_headers(lines: str) -> str { parsed_text("GET / HTTP/1.1\r\n$lines\r\n") }
+
+test "plain requests" {
+    assert parsed_text("GET /a/b?c=d&e HTTP/1.1\r\nHost: x\r\n\r\nGET") == "GET /a/b [c=d&e] [] keep [GET]"
+    assert parsed_text("GET /a#b?c HTTP/1.1\r\n\r\n") == "GET /a [] [] keep []"
+    assert parsed_text("GET http://x:1/a?b HTTP/1.1\r\n\r\n") == "GET /a [b] [] keep []"
+    assert parsed_text("GET http://x HTTP/1.1\r\n\r\n") == "GET / [] [] keep []"
+    assert parsed_text("\r\n\r\nGET / HTTP/1.1\r\n\r\n") == "GET / [] [] keep []"
+}
+
+test "who closes the connection" {
+    assert with_headers("Connection: Close\r\n") == "GET / [] [] close []"
+    assert with_headers("connection: upgrade , close\r\n") == "GET / [] [] close []"
+    assert with_headers("connection: closed\r\n") == "GET / [] [] keep []"
+    assert parsed_text("GET / HTTP/1.0\r\n\r\n") == "GET / [] [] close []"
+    assert parsed_text("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n") == "GET / [] [] agreed []"
+}
+
+test "request lines that are refused" {
+    for line in ["GET /", "GET  / HTTP/1.1", "GET / HTTP/2.0", "GET / HTTP/1.2", "GET / x HTTP/1.1", "", "GET /\t HTTP/1.1", "GET /a\rb HTTP/1.1", "GET /a\nb HTTP/1.1", "GET /\x7f HTTP/1.1"] {
+        assert parsed_text("$line\r\nhost: x\r\n\r\n") == "broken 400"
+    }
+}
+
+test "headers that are refused" {
+    for lines in [
+        "host : x\r\n", " host: x\r\n", "a: b\r\n c: d\r\n", "a\r\n", ": a\r\n", "a: b\0\r\n", "a: b\rc: d\r\n", "a: b\nc: d\r\n",
+        "content-length: 1\r\ncontent-length: 2\r\n", "content-length: +1\r\n", "content-length: 1, 1\r\n", "content-length:\r\n",
+        "content-length: 99999999999999999999\r\n", "content-length: 0\r\ntransfer-encoding: chunked\r\n",
+        "transfer-encoding: gzip, chunked\r\n", "transfer-encoding: xchunked\r\n",
+        "transfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n",
+    ] {
+        assert with_headers(lines) == "broken 400"
+    }
+    assert parsed_text("POST / HTTP/1.0\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n") == "broken 400"
+}
+
+test "bodies with a length" {
+    assert parsed_text("POST /tx HTTP/1.1\r\ncontent-length: 3\r\n\r\nabcd") == "POST /tx [] [abc] keep [d]"
+    assert parsed_text("POST /tx HTTP/1.1\r\ncontent-length: 3\r\ncontent-length: 3\r\n\r\nabc") == "POST /tx [] [abc] keep []"
+    assert parsed_text("POST /tx HTTP/1.1\r\ncontent-length: 3\r\n\r\nab") == "partial true false"
+    assert parsed_text("POST /tx HTTP/1.1\r\ncontent-length: 3\r\nexpect: 100-Continue\r\n\r\n") == "partial true true"
+    assert parsed_text("POST /tx HTTP/1.1\r\ncontent-length: 1000001\r\n\r\n") == "broken 413"
+    assert parsed_text("POST /tx HTTP/1.1\r\ncontent-length: 3\r\n") == "partial false false"
+}
+
+/// A request whose chunked body is `body`.
+priv fn with_chunks(body: str) -> str { "POST /tx HTTP/1.1\r\ntransfer-encoding: Chunked\r\n\r\n$body" }
+
+test "chunked bodies" {
+    assert parsed_text(with_chunks("3\r\nabc\r\n0\r\n\r\n")) == "POST /tx [] [abc] keep []"
+    assert parsed_text(with_chunks("3;x=y\r\nabc\r\n0A \r\n0123456789\r\n0\r\na: b\r\n\r\nGET")) == "POST /tx [] [abc0123456789] keep [GET]"
+    for bad in ["3\r\nabcd\r\n", "x\r\n", "\r\n", "3x\r\nabc\r\n", "-1\r\n", "000000003\r\nabc\r\n", "3\n\r\nabc\r\n", "3;a\nb\r\nabc\r\n", "3 x\r\nabc\r\n"] {
+        assert parsed_text(with_chunks("${bad}0\r\n\r\n")) == "broken 400"
+    }
+    assert parsed_text(with_chunks("f4241\r\n")) == "broken 413"
+    for bad in ["a: b\nc: d\r\n", "a\r\n", " a: b\r\n", "a: \0\r\n"] {
+        assert parsed_text(with_chunks("0\r\n$bad\r\n")) == "broken 400"
+    }
+}
+
+/// `text`, `n` times.
+priv fn repeated(text: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * n)
+    for _ in 0..n { out.push_str(text) }
+    out.into_str_lossy()
+}
+
+test "chunked bodies that are mostly something else" {
+    let name = repeated("x", MAX_SIZE_LINE - 2)
+    assert parsed_text(with_chunks("3;$name\r\nabc\r\n0\r\n\r\n")) == "POST /tx [] [abc] keep []"
+    // One more is refused, whether the line is complete or not.
+    assert parsed_text(with_chunks("3;x$name\r\nabc\r\n0\r\n\r\n")) == "broken 400"
+    assert parsed_text(with_chunks("3;x${name}xx")) == "broken 400"
+    let line = repeated("y", 1000)
+    assert parsed_text(with_chunks("${repeated("1;$line\r\na\r\n", 2000)}0\r\n\r\n")).starts_with("POST ")
+    assert parsed_text(with_chunks("${repeated("1;$line\r\na\r\n", 2300)}0\r\n\r\n")) == "broken 413"
+    assert parsed_text(with_chunks("0\r\n${repeated("a: b\r\n", 11000)}\r\n")) == "broken 400"
+    assert parsed_text(with_chunks("0\r\n${repeated("a: b\r\n", 11000)}")) == "broken 400"
+}
+
+test "a request that comes byte by byte reads the same" {
+    let text = with_chunks("3\r\nabc\r\n2;x\r\nde\r\n0\r\nt: u\r\n\r\n")
+    let raw: [u8] = std.bytes.of_str(text)
+    let p = Progress.new()
+    for n in 0..raw.len {
+        // The parser may ask not to be called before there is enough.
+        if n < p.need { continue }
+        assert parse_request(raw[0..n], mut p) is .Partial { .. }
+    }
+    assert p.need <= raw.len
+    let .Whole { request, used, .. } = parse_request(raw, mut p) else { assert false; return }
+    assert used == raw.len
+    assert std.text.from_utf8_lossy(request.body) == "abcde"
+}
+
+test "too long headers" {
+    let long = std.bytes.Bytes.new()
+    long.push_str("GET /")
+    for _ in 0..MAX_HEAD { long.push_byte(97) }
+    let p = Progress.new()
+    let .Broken { status, .. } = parse_request(long.view_of(), mut p) else { assert false; return }
+    assert status == 431
+}
+
+test "dates" {
+    assert http_date(std.time.parse_rfc3339("1994-11-06T08:49:37Z")?) == "Sun, 06 Nov 1994 08:49:37 GMT"
+}

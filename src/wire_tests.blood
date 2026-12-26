@@ -1,0 +1,37 @@
+namespace hematite
+
+priv fn bytes_of(hex: str) -> Vec<u8> {
+    let .Some(v) = unhex(std.bytes.of_str(hex)) else { return [] }
+    v
+}
+
+test "compact sizes round-trip" {
+    let sizes: [u64; 7] = [0, 252, 253, 65535, 65536, 4294967295, 4294967296]
+    for i in 0..sizes.len {
+        let out = std.bytes.Bytes.new()
+        push_size(mut out, sizes[i])
+        let at: u64 = 0
+        assert take_size(out.view_of(), mut at)? == sizes[i]
+        assert at == out.len()
+    }
+}
+
+test "reads past the end fail" {
+    let raw: [u8; 3] = [0xfe, 1, 2]
+    let at: u64 = 0
+    let got = try { take_size(raw, mut at)? } catch { Truncated { .. } => 77 }
+    assert got == 77
+}
+
+test "decimal numbers" {
+    assert (number_of(b"000000000000000000000000000003") ?? 0) == 3
+    assert (number_of(b"18446744073709551615") ?? 0) == 18446744073709551615
+    for text in ["", "18446744073709551616", "99999999999999999999", "+1", "-1", "1 ", "1.0"] { assert number_of(std.bytes.of_str(text)) is .None }
+}
+
+test "hex decoding" {
+    assert hex_text(bytes_of("00ffA0")) == "00ffa0"
+    assert unhex(b"0") is .None
+    assert unhex(b"0g") is .None
+    assert unhex32(b"00", true) is .None
+}

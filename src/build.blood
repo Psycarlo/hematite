@@ -1,0 +1,197 @@
+// Turns raw blocks into the table of a new segment.
+namespace hematite
+
+/// Raw blocks of consecutive heights, back to back.
+pub struct Batch { from: u32, raw: std.bytes.Bytes, blocks: Vec<RawBlock> }
+
+@derive(Copy)
+pub struct RawBlock { at: u64, size: u32 }
+
+/// An input spends an output that no indexed transaction has.
+@derive(Copy)
+pub struct MissingOutput { tx: u32 }
+
+pub fn Batch.new(from: u32) -> Batch { Batch { from: from, raw: std.bytes.Bytes.new(), blocks: [] } }
+
+pub fn Batch.push(mut b: Batch, block: [u8]) {
+    b.blocks.push(RawBlock { at: b.raw.len(), size: block.len.to_u32() })
+    b.raw.push_bytes(block)
+}
+
+/// The first 8 bytes of a hash, and the number of what it names.
+@derive(Copy)
+struct KeyRow { key: u64, n: u32 }
+
+/// An input whose spent output is still to be found.
+@derive(Copy)
+struct OpenInput { prev_at: u64, tx: u32, index: u32 }
+
+@derive(Copy)
+struct SpendRow { key: u64, tx: u32, index: u32 }
+
+fn compare_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+fn compare_keys(a: KeyRow, b: KeyRow) -> Ordering {
+    if a.key != b.key { compare_u64(a.key, b.key) } else { compare_u64(a.n.to_u64(), b.n.to_u64()) }
+}
+
+fn compare_history(a: HistoryRow, b: HistoryRow) -> Ordering {
+    if a.hi != b.hi { return compare_u64(a.hi, b.hi) }
+    if a.lo != b.lo { return compare_u64(a.lo, b.lo) }
+    compare_u64((a.tx.to_u64() << 32) | a.slot.to_u64(), (b.tx.to_u64() << 32) | b.slot.to_u64())
+}
+
+/// The number of the transaction `id` among the batch's own; the last one when two share it.
+fn find_in_batch(keys: Vec<KeyRow>, txids: std.bytes.Bytes, first_tx: u32, id: [u8; 32]) -> Option<u32> {
+    let key = hash_key(id)
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if keys[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    let found: Option<u32> = .None
+    while lo < keys.len() && keys[lo].key == key {
+        let at = (keys[lo].n - first_tx).to_u64() * TXID_ROW
+        if std.bytes.eq(txids.view_range(at, at + 32), id) { found = .Some(keys[lo].n) }
+        lo = lo + 1
+    }
+    found
+}
+
+/// The table of the segment that holds `batch`, which must follow the last block of `ix`.
+/// `file` is the block file that the raw blocks go to.
+pub fn build_segment(ix: Index, batch: Batch, file: u32) -> std.bytes.Bytes fails { Truncated, MissingOutput } {
+    let raw = batch.raw.view_of()
+    let first_tx = ix.tx_count()
+    let tx = first_tx
+    let block_rows = std.bytes.Bytes.with_capacity(batch.blocks.len() * BLOCK_ROW)
+    let txids = std.bytes.Bytes.new()
+    let offsets = std.bytes.Bytes.new()
+    let tx_keys: Vec<KeyRow> = []
+    let block_keys: Vec<KeyRow> = []
+    let outputs: Vec<TxOut> = []
+    // Where each transaction's outputs start in `outputs`.
+    let first_output: Vec<u64> = []
+    let open: Vec<OpenInput> = []
+    let rows: Vec<HistoryRow> = []
+    for i in 0..batch.blocks.len() {
+        let b = batch.blocks[i]
+        let at = b.at
+        let end = b.at + b.size.to_u64()
+        let header = take_span(raw[0..end], mut at, HEADER_LEN)?
+        let hash = sha256d(cut(raw, header))
+        block_keys.push(KeyRow { key: hash_key(hash), n: batch.from + i.to_u32() })
+        let n = take_size(raw[0..end], mut at)?
+        let weight = (at - b.at) * 4
+        for _ in 0..n {
+            offsets.push_u32_le((at - b.at).to_u32())
+            let t = take_tx(raw[0..end], mut at)?
+            let id = t.txid(raw)
+            txids.push_bytes(id)
+            tx_keys.push(KeyRow { key: hash_key(id), n: tx })
+            weight = weight + t.weight()
+            first_output.push(outputs.len())
+            for k in 0..t.outputs.len() {
+                let o = t.outputs[k]
+                outputs.push(o)
+                let script = cut(raw, o.script)
+                if is_op_return(script) { continue }
+                let h = std.crypto.sha256(script)
+                rows.push(HistoryRow {
+                    hi: std.bytes.load_u64_be(h, 0),
+                    lo: std.bytes.load_u64_be(h, 8),
+                    tx: tx,
+                    slot: k.to_u32(),
+                    value: o.value,
+                    prev_tx: 0,
+                    prev_vout: 0,
+                })
+            }
+            for k in 0..t.inputs.len() {
+                if t.inputs[k].is_null(raw) { continue }
+                open.push(OpenInput { prev_at: t.inputs[k].prev_at, tx: tx, index: k.to_u32() })
+            }
+            tx = tx + 1
+        }
+        if at != end { fail Truncated { at: at } }
+        push_block_row(mut block_rows, BlockRow {
+            hash: hash,
+            first_tx: tx - n.to_u32(),
+            txs: n.to_u32(),
+            file: file,
+            size: b.size,
+            at: b.at,
+            weight: weight.to_u32(),
+        }, cut(raw, header))
+    }
+    tx_keys.sort_unstable_by(compare_keys)
+    block_keys.sort_unstable_by(compare_keys)
+
+    let spends: Vec<SpendRow> = Vec.with_capacity(open.len())
+    rows.reserve(open.len())
+    for i in 0..open.len() {
+        let o = open[i]
+        let id = load32(raw, o.prev_at)
+        let vout = std.bytes.load_u32_le(raw, o.prev_at + 32)
+        let prev: u32 = 0
+        let value: u64 = 0
+        let hash: [u8; 32] = [0; 32]
+        if find_in_batch(tx_keys, txids, first_tx, id) is .Some(n) {
+            let from = (n - first_tx).to_u64()
+            let to = if from + 1 < first_output.len() { first_output[from + 1] } else { outputs.len() }
+            let k = first_output[from] + vout.to_u64()
+            if k >= to { fail MissingOutput { tx: o.tx } }
+            prev = n
+            value = outputs[k].value
+            hash = std.crypto.sha256(cut(raw, outputs[k].script))
+        } else {
+            let .Some(n) = ix.find_tx(id) else { fail MissingOutput { tx: o.tx } }
+            let from = ix.raw_tx(n)
+            let .Some(out) = output_at(from, vout) else { fail MissingOutput { tx: o.tx } }
+            prev = n
+            value = out.value
+            hash = std.crypto.sha256(cut(from, out.script))
+        }
+        spends.push(SpendRow { key: spend_key(prev, vout), tx: o.tx, index: o.index })
+        rows.push(HistoryRow {
+            hi: std.bytes.load_u64_be(hash, 0),
+            lo: std.bytes.load_u64_be(hash, 8),
+            tx: o.tx,
+            slot: o.index | SPEND_BIT,
+            value: value,
+            prev_tx: prev,
+            prev_vout: vout,
+        })
+    }
+    spends.sort_unstable_by { a, b => compare_u64(a.key, b.key) }
+    rows.sort_unstable_by(compare_history)
+
+    let l = Layout.new(batch.from, batch.blocks.len().to_u32(), first_tx, tx - first_tx, spends.len(), rows.len())
+    let out = std.bytes.Bytes.with_capacity(l.end)
+    l.push_header(mut out)
+    out.push_bytes(block_rows.view_of())
+    out.push_bytes(txids.view_of())
+    out.push_bytes(offsets.view_of())
+    out.resize(l.tx_index_at, 0)
+    push_keys(mut out, tx_keys)
+    out.resize(l.block_index_at, 0)
+    push_keys(mut out, block_keys)
+    out.resize(l.spends_at, 0)
+    for i in 0..spends.len() {
+        out.push_u64_le(spends[i].key)
+        out.push_u32_le(spends[i].tx)
+        out.push_u32_le(spends[i].index)
+    }
+    for i in 0..rows.len() { push_history_row(mut out, rows[i]) }
+    out
+}
+
+fn push_keys(mut out: std.bytes.Bytes, keys: Vec<KeyRow>) {
+    for i in 0..keys.len() {
+        out.push_u64_le(keys[i].key)
+        out.push_u32_le(keys[i].n)
+    }
+}

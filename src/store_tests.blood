@@ -1,0 +1,257 @@
+namespace hematite
+
+/// An output to spend: a transaction of the test chain, by id, and the output's number.
+@derive(Copy)
+struct Coin { id: [u8; 32], vout: u32 }
+
+/// A legacy transaction. Each output is a value and the one byte its script repeats.
+priv fn make_tx(coins: Vec<Coin>, outputs: Vec<(u64, u8)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(2)
+    push_size(mut out, coins.len())
+    for i in 0..coins.len() {
+        out.push_bytes(coins[i].id)
+        out.push_u32_le(coins[i].vout)
+        push_size(mut out, 0)
+        out.push_u32_le(0xffffffff)
+    }
+    push_size(mut out, outputs.len())
+    for i in 0..outputs.len() {
+        let (value, byte) = outputs[i]
+        out.push_u64_le(value)
+        push_size(mut out, 5)
+        for _ in 0..5 { out.push_byte(byte) }
+    }
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+/// A coinbase: its input's outpoint is null, and `tag` makes its id unique.
+priv fn make_coinbase(tag: u32, value: u64, byte: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(1)
+    push_size(mut out, 1)
+    for _ in 0..32 { out.push_byte(0) }
+    out.push_u32_le(0xffffffff)
+    push_size(mut out, 4)
+    out.push_u32_le(tag)
+    out.push_u32_le(0xffffffff)
+    push_size(mut out, 1)
+    out.push_u64_le(value)
+    push_size(mut out, 5)
+    for _ in 0..5 { out.push_byte(byte) }
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+priv fn make_block(nonce: u32, prev: [u8; 32], txs: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(4)
+    out.push_bytes(prev)
+    for _ in 0..32 { out.push_byte(7) }
+    out.push_u32_le(1700000000 + nonce)
+    out.push_u32_le(0x207fffff)
+    out.push_u32_le(nonce)
+    push_size(mut out, txs.len())
+    for i in 0..txs.len() { out.push_bytes(txs[i]) }
+    out.into_vec()
+}
+
+priv fn script_hash_of(byte: u8) -> [u8; 32] {
+    let script: [u8; 5] = [byte; 5]
+    std.crypto.sha256(script)
+}
+
+/// Every history row of the script that repeats `byte`, as text.
+priv fn history_text(ix: Index, byte: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in ix.history(script_hash_of(byte)) {
+        for i in r.from..r.to {
+            let row = ix.history_row(r.segment, i)
+            let kind = if row.is_spend() { "spend" } else { "fund" }
+            out.push_str("$kind ${row.tx}:${row.index()} ${row.value}")
+            if row.is_spend() { out.push_str(" of ${row.prev_tx}:${row.prev_vout}") }
+            out.push_str("; ")
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Appends one block to the store as a segment of its own.
+priv fn add(mut st: Store, block: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    let batch = Batch.new(st.ix.height_count())
+    batch.push(block)
+    st.append(batch)?
+}
+
+struct Chain { blocks: Vec<Vec<u8>>, ids: Vec<[u8; 32]>, raws: Vec<Vec<u8>> }
+
+/// Four blocks, eight transactions: outputs spent in the same block, in the next, and two later.
+priv fn small_chain() -> Chain {
+    let raws: Vec<Vec<u8>> = []
+    let ids: Vec<[u8; 32]> = []
+    raws.push(make_coinbase(0, 50, 0x61))
+    ids.push(sha256d(raws[0]))
+    raws.push(make_coinbase(1, 50, 0x62))
+    ids.push(sha256d(raws[1]))
+    raws.push(make_tx([Coin { id: ids[0], vout: 0 }], [(30, 0x62), (20, 0x61)]))
+    ids.push(sha256d(raws[2]))
+    raws.push(make_tx([Coin { id: ids[2], vout: 1 }], [(19, 0x63), (0, 0x6a)]))
+    ids.push(sha256d(raws[3]))
+    raws.push(make_coinbase(2, 50, 0x62))
+    ids.push(sha256d(raws[4]))
+    raws.push(make_tx([Coin { id: ids[2], vout: 0 }, Coin { id: ids[1], vout: 0 }], [(80, 0x63)]))
+    ids.push(sha256d(raws[5]))
+    raws.push(make_coinbase(3, 50, 0x62))
+    ids.push(sha256d(raws[6]))
+    raws.push(make_tx([Coin { id: ids[5], vout: 0 }], [(79, 0x61)]))
+    ids.push(sha256d(raws[7]))
+    let zero: [u8; 32] = [0; 32]
+    let blocks: Vec<Vec<u8>> = []
+    blocks.push(make_block(0, zero, [raws[0].clone()]))
+    let h0 = sha256d(blocks[0][0..80])
+    blocks.push(make_block(1, h0, [raws[1].clone(), raws[2].clone(), raws[3].clone()]))
+    let h1 = sha256d(blocks[1][0..80])
+    blocks.push(make_block(2, h1, [raws[4].clone(), raws[5].clone()]))
+    let h2 = sha256d(blocks[2][0..80])
+    blocks.push(make_block(3, h2, [raws[6].clone(), raws[7].clone()]))
+    Chain { blocks: blocks, ids: ids, raws: raws }
+}
+
+/// The answers for the small chain are the same however its blocks are split into segments.
+priv fn check_small_chain(ix: Index, c: Chain) {
+    assert ix.height_count() == 4
+    assert ix.tx_count() == 8
+    for i in 0..8 {
+        let n = ix.find_tx(c.ids[i]) ?? 99
+        assert n == i.to_u32()
+        assert std.bytes.eq(ix.raw_tx(n), c.raws[i])
+        assert std.bytes.eq(ix.txid(n), c.ids[i])
+    }
+    assert ix.find_tx(script_hash_of(1)) is .None
+    let heights: [u32; 8] = [0, 1, 1, 1, 2, 2, 3, 3]
+    for i in 0..8 { assert ix.height_of(i.to_u32()) == heights[i] }
+    for h in 0..4 {
+        let b = ix.block(h.to_u32())
+        assert std.bytes.eq(ix.raw_block(h.to_u32()), c.blocks[h])
+        assert std.bytes.eq(ix.header(h.to_u32()), c.blocks[h][0..80])
+        assert (ix.find_block(b.hash) ?? 99) == h.to_u32()
+        assert b.weight == c.blocks[h].len().to_u32() * 4
+    }
+    assert history_text(ix, 0x61) == "fund 0:0 50; fund 2:1 20; spend 2:0 50 of 0:0; spend 3:0 20 of 2:1; fund 7:0 79; "
+    assert history_text(ix, 0x62) == "fund 1:0 50; fund 2:0 30; fund 4:0 50; spend 5:0 30 of 2:0; spend 5:1 50 of 1:0; fund 6:0 50; "
+    assert history_text(ix, 0x63) == "fund 3:0 19; fund 5:0 80; spend 7:0 80 of 5:0; "
+    assert history_text(ix, 0x6a) == ""
+    let (a, b) = ix.spender(2, 0) ?? (99, 99)
+    assert a == 5 && b == 0
+    let (a, b) = ix.spender(5, 0) ?? (99, 99)
+    assert a == 7 && b == 0
+    assert ix.spender(3, 0) is .None
+}
+
+/// Makes an index of the first block; returns the number of its segment.
+priv fn first_segment(c: Chain) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    let st = open_store("/ix")?
+    defer st.close()
+    add(mut st, c.blocks[0])?
+    st.cat.segments[0].id
+}
+
+priv fn check_reopened(c: Chain) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let again = open_store("/ix")?
+    defer again.close()
+    check_small_chain(again.ix, c)
+}
+
+test "one block per segment, merged step by step, and reopened" {
+    provide { std.sys.MemFs } {
+        let c = small_chain()
+        let st = open_store("/ix")?
+        defer st.close()
+        for i in 0..4 { add(mut st, c.blocks[i])? }
+        assert st.cat.segments.len() == 4
+        check_small_chain(st.ix, c)
+        while st.merge_step()? { check_small_chain(st.ix, c) }
+        assert st.cat.segments.len() < 4
+        st.merge_run(0, st.cat.segments.len())?
+        assert st.cat.segments.len() == 1
+        assert st.cat.files.len() == 1
+        check_small_chain(st.ix, c)
+        st.sweep()
+        assert std.sys.Fs.list("/ix")?.len() == 3
+        check_reopened(c)?
+    }
+}
+
+test "a whole chain in one batch" {
+    provide { std.sys.MemFs } {
+        let c = small_chain()
+        let st = open_store("/ix")?
+        defer st.close()
+        let batch = Batch.new(0)
+        for i in 0..4 { batch.push(c.blocks[i]) }
+        st.append(batch)?
+        assert st.cat.segments.len() == 1
+        check_small_chain(st.ix, c)
+    }
+}
+
+test "a reorganization takes blocks out and keeps their transactions" {
+    provide { std.sys.MemFs } {
+        let c = small_chain()
+        let st = open_store("/ix")?
+        defer st.close()
+        for i in 0..4 { add(mut st, c.blocks[i])? }
+        st.pop_to(3)?
+        assert st.ix.height_count() == 3
+        assert st.ix.find_tx(c.ids[7]) is .None
+        assert st.ix.spender(5, 0) is .None
+        let .Some(old) = st.ix.orphaned_tx(c.ids[7]) else { assert false; return }
+        assert std.bytes.eq(old, c.raws[7])
+        // Another block takes its place, and the spent output is spent by another transaction.
+        let other = make_tx([Coin { id: c.ids[5], vout: 0 }], [(78, 0x62)])
+        let tip = st.ix.block(2).hash
+        add(mut st, make_block(9, tip, [make_coinbase(9, 50, 0x61), other.clone()]))?
+        assert st.ix.height_count() == 4
+        assert (st.ix.find_tx(sha256d(other)) ?? 99) == 7
+        assert history_text(st.ix, 0x63) == "fund 3:0 19; fund 5:0 80; spend 7:0 80 of 5:0; "
+        // Orphans are still there after a restart.
+        let again = open_store("/ix")?
+        defer again.close()
+        assert again.ix.orphaned_tx(c.ids[7]) is .Some(_)
+    }
+}
+
+test "blocks that spend unknown outputs are refused and change nothing" {
+    provide { std.sys.MemFs } {
+        let c = small_chain()
+        let st = open_store("/ix")?
+        defer st.close()
+        add(mut st, c.blocks[0])?
+        let refused = try {
+            add(mut st, c.blocks[2])?
+            false
+        } catch {
+            MissingOutput { .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert st.ix.height_count() == 1
+    }
+}
+
+test "a missing file makes the index refuse to open" {
+    provide { std.sys.MemFs } {
+        let c = small_chain()
+        let id = first_segment(c)?
+        std.sys.Fs.remove(segment_path("/ix", id))?
+        let refused = try {
+            open_store("/ix")?.close()
+            false
+        } catch {
+            Corrupt { .. } => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}

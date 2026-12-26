@@ -1,0 +1,666 @@
+// The REST endpoints of Esplora, and the metrics page.
+namespace hematite
+
+/// What the replies depend on besides the chain.
+pub struct Site {
+    net: Network,
+    /// How many unspent outputs an address may have before asking for them is refused.
+    utxos_limit: u64,
+    /// The `Access-Control-Allow-Origin` value.
+    cors: Option<str>,
+    /// The longest history that Electrum clients get, or can subscribe to.
+    history_limit: u64,
+    /// What Electrum clients are greeted with.
+    banner: str,
+    serves: Service,
+}
+
+/// What a server thread is for.
+@derive(Copy, Eq)
+pub enum Service { Rest, Metrics, Electrum }
+
+/// What one server thread works with.
+pub linear struct Worker {
+    ix: Index,
+    site: Site,
+    /// What its Electrum clients subscribed to.
+    subs: Subs,
+    /// Parts of the Merkle tree over all headers, from the first one on.
+    chunks: Vec<ChunkRoot>,
+}
+
+/// `key` is a secret number.
+pub fn Worker.new(dir: str, move site: Site, key: std.crypto.SipKey) -> Worker {
+    Worker { ix: Index.new(dir), site: move site, subs: Subs.new(key), chunks: [] }
+}
+
+pub fn Worker.close(move w: Worker) {
+    let Worker { ix, site: _, subs: _, chunks: _ } = move w
+    ix.close()
+}
+
+/// Seconds a reply may be cached: when it can't change any more, when it can, and for the page of
+/// the newest transactions.
+const TTL_LONG: u32 = 157784630
+const TTL_SHORT: u32 = 10
+const TTL_RECENT: u32 = 5
+
+/// A block this deep is taken as final.
+const FINAL_DEPTH: u32 = 10
+
+/// How many blocks `/blocks` lists.
+const BLOCK_LIST: u32 = 10
+
+const PACKAGE_LIMIT: u64 = 25
+
+/// How long fee estimates are good for.
+const FEES_NS: u64 = 60000000000
+
+/// How often a request is tried while the index changes under it, a millisecond apart.
+const TRIES: u32 = 1000
+
+pub fn text_reply(status: u32, message: str, ttl: Option<u32>) -> Reply {
+    let body = std.bytes.Bytes.with_capacity(message.len())
+    body.push_str(message)
+    Reply { status: status, kind: "text/plain", ttl: ttl, body: body }
+}
+
+fn json_reply(move body: std.bytes.Bytes, ttl: u32) -> Reply {
+    Reply { status: 200, kind: "application/json", ttl: .Some(ttl), body: move body }
+}
+
+fn raw_reply(data: [u8], ttl: u32) -> Reply {
+    let body = std.bytes.Bytes.with_capacity(data.len)
+    body.push_bytes(data)
+    Reply { status: 200, kind: "application/octet-stream", ttl: .Some(ttl), body: body }
+}
+
+/// How long something in the block at `height` may be cached; `None` for something unconfirmed.
+fn Index.ttl(ix: Index, height: Option<u32>) -> u32 {
+    let .Some(h) = height else { return TTL_SHORT }
+    if ix.height_count() - 1 - h >= FINAL_DEPTH { TTL_LONG } else { TTL_SHORT }
+}
+
+/// Reads a number of at most `most`.
+fn parse_number(text: str, most: u64) -> Option<u64> {
+    let raw: [u8] = std.bytes.of_str(text)
+    let from: u64 = if text.len() > 1 && raw[0] == 43 { 1 } else { 0 }
+    let .Some(n) = number_of(raw[from..text.len()]) else { return .None }
+    if n > most { .None } else { .Some(n) }
+}
+
+const ANY: u64 = 18446744073709551615
+const ANY_U32: u64 = 4294967295
+
+fn parse_hash(text: str) -> [u8; 32] fails { Refusal } {
+    unhex32(std.bytes.of_str(text), true) ?? fail bad_request("Invalid hex string")
+}
+
+/// The value of `name` in a query string; the last one when there are several.
+fn query_value(query: str, name: str) -> Option<str> {
+    let out: Option<str> = .None
+    for pair in query.split("&") {
+        let mark = find_bytes(std.bytes.of_str(pair), b"=", 0) ?? pair.len()
+        let key = ""
+        std.enc.push_percent_decode_form_lossy(mut key, pair[0..mark])
+        if key != name { continue }
+        let value = ""
+        if mark < pair.len() { std.enc.push_percent_decode_form_lossy(mut value, pair[mark + 1..pair.len()]) }
+        out = .Some(value)
+    }
+    out
+}
+
+/// Moves to the published index. False when that didn't work and should be tried again.
+fn Worker.refresh(mut w: Worker, live: std.sync.Mutex<Live>) -> bool needs { std.sys.Fs } {
+    let newer: Option<Catalog> = live.with { l => if l.cat.version == w.ix.version { .None } else { .Some(l.cat.clone_of()) } }
+    let .Some(cat) = newer else { return true }
+    w.ix.follow(cat)
+}
+
+/// The requests that bitcoind has a part in.
+@derive(Copy, Eq)
+enum Errand {
+    /// Sending the transaction in the query string.
+    Broadcast
+    /// Sending the transaction in the body.
+    Send
+    SendPackage
+}
+
+/// The parts of the path. The first is what comes before the first slash; parts after the fifth
+/// don't count.
+fn path_parts(path: str) -> Vec<str> {
+    let p = path.split("/")
+    if p.len() > 0 { let _ = p.remove(0) ?? "" }
+    p.truncate(5)
+    p
+}
+
+fn errand_of(q: Request, p: Vec<str>) -> Option<Errand> {
+    let n = p.len()
+    if q.method == "GET" && n == 1 && p[0] == "broadcast" { return .Some(.Broadcast) }
+    if q.method == "POST" && n == 1 && p[0] == "tx" { return .Some(.Send) }
+    if q.method == "POST" && n == 2 && p[0] == "txs" && p[1] == "package" { return .Some(.SendPackage) }
+    .None
+}
+
+/// Answers a request; `None` when `run_errand` has to, because bitcoind can be slow.
+pub fn Worker.answer(mut w: Worker, live: std.sync.Mutex<Live>, q: Request) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock } {
+    let p = path_parts(q.path)
+    if w.site.serves == .Rest && errand_of(q, p) is .Some(_) { return .None }
+    let tries: u32 = 0
+    while tries < TRIES {
+        tries = tries + 1
+        if !w.refresh(live) {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        try { return .Some(w.route(live, q, p)?) } catch {
+            Stale {} => continue,
+            Refusal { status, message } => return .Some(text_reply(status, message, .None)),
+            Truncated { .. } => break,
+        }
+    }
+    .Some(text_reply(500, "Internal error", .None))
+}
+
+/// Answers the requests that `answer` leaves.
+pub fn Worker.run_errand(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, q: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        match errand_of(q, path_parts(q.path)) ?? fail not_there("endpoint does not exist") {
+            .Broadcast => w.broadcast(mut r, live, query_value(q.query, "tx") ?? fail bad_request("Missing tx"))?,
+            .Send => w.broadcast(mut r, live, body_text(q)?)?,
+            .SendPackage => w.submit_package(mut r, live, q)?,
+        }
+    } catch { Refusal { status, message } => text_reply(status, message, .None) }
+}
+
+fn Worker.route(mut w: Worker, live: std.sync.Mutex<Live>, q: Request, p: Vec<str>) -> Reply fails { Refusal, Stale, Truncated } {
+    if w.site.serves == .Metrics { return metrics_page(w.ix, live)? }
+    let n = p.len()
+    let found: Option<Reply> = .None
+    if n > 0 && q.method == "GET" {
+        if p[0] == "blocks" && n <= 3 {
+            found = w.get_blocks(p)?
+        } else if p[0] == "block-height" && n == 2 {
+            let h = parse_number(p[1], ANY) ?? fail bad_request("Invalid number")
+            if h >= w.ix.height_count().to_u64() { fail not_there("Block not found") }
+            found = .Some(text_reply(200, hash_text(w.ix.block(h.to_u32()).hash), .Some(w.ix.ttl(.Some(h.to_u32())))))
+        } else if p[0] == "block" && n >= 2 {
+            found = w.get_block(p)?
+        } else if (p[0] == "address" || p[0] == "scripthash") && n >= 2 {
+            found = w.get_script(live, p)?
+        } else if p[0] == "tx" && n >= 2 {
+            found = w.get_tx(live, p)?
+        } else if p[0] == "mempool" && n <= 2 {
+            found = get_mempool(live, if n == 2 { p[1] } else { "" }, n)
+        } else if p[0] == "fee-estimates" && n == 1 {
+            found = .Some(fees_reply(live))
+        } else if p[0] == "address-prefix" && n == 2 {
+            fail bad_request("address search disabled")
+        } else if p[0] == "block-template" && n == 1 {
+            fail Refusal { status: 403, message: "mining REST endpoints are disabled" }
+        }
+    }
+    if move found is .Some(r) { return move r }
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str(mut quoted, q.path)
+    fail not_there("endpoint does not exist ${quoted.into_str_lossy()}")
+}
+
+fn body_text(q: Request) -> str fails { Refusal } {
+    try { std.text.from_utf8_slice(q.body)? } catch { std.Malformed { .. } => fail bad_request("invalid utf-8 sequence") }
+}
+
+fn Worker.get_blocks(w: Worker, p: Vec<str>) -> Option<Reply> fails { Refusal, Truncated } {
+    let tip = w.ix.height_count() - 1
+    if p.len() == 3 {
+        if p[1] != "tip" { return .None }
+        if p[2] == "hash" { return .Some(text_reply(200, hash_text(w.ix.block(tip).hash), .Some(TTL_SHORT))) }
+        if p[2] == "height" { return .Some(text_reply(200, "$tip", .Some(TTL_SHORT))) }
+        return .None
+    }
+    let from = tip
+    if p.len() == 2 {
+        if parse_number(p[1], ANY) is .Some(h) {
+            if h > tip.to_u64() { fail not_there("Block not found") }
+            from = h.to_u32()
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let n: u32 = 0
+    while n < BLOCK_LIST && n <= from {
+        if n > 0 { out.push_byte(',') }
+        w.ix.push_block(mut out, from - n)?
+        n = n + 1
+    }
+    out.push_byte(']')
+    .Some(json_reply(out, TTL_SHORT))
+}
+
+fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> fails { Refusal, Truncated } {
+    let n = p.len()
+    let what = if n > 2 { p[2] } else { "" }
+    // Only an existing endpoint complains about the hash.
+    let short = what == "status" || what == "txids" || what == "header" || what == "raw"
+    if !(n == 2 || (n == 3 && short) || (n == 4 && what == "txid") || (n >= 3 && n <= 4 && what == "txs")) { return .None }
+    let hash = parse_hash(p[1])?
+    let at = w.ix.find_block(hash)
+    let out = std.bytes.Bytes.new()
+    if what == "status" && n == 3 {
+        w.ix.push_block_status(mut out, at)
+        return .Some(json_reply(out, w.ix.ttl(at)))
+    }
+    // This number is read before the block is looked up.
+    let nth: u64 = if what == "txid" { parse_number(p[3], ANY) ?? fail bad_request("Invalid number") } else { 0 }
+    if at is .None && (what == "txids" || what == "txid") {
+        // Like electrs, also for a block that is not in the chain any more.
+        let .Some(ids) = w.ix.orphaned_txids(hash) else { fail not_there("Block not found") }
+        if what == "txid" {
+            if nth >= ids.len() { fail not_there("tx index out of range") }
+            return .Some(text_reply(200, hash_text(ids[nth]), .Some(TTL_LONG)))
+        }
+        push_txid_list(mut out, ids)
+        return .Some(json_reply(out, TTL_LONG))
+    }
+    let h = at ?? fail not_there("Block not found")
+    if n == 2 {
+        w.ix.push_block(mut out, h)?
+        return .Some(json_reply(out, TTL_LONG))
+    }
+    if what == "txids" {
+        w.ix.push_block_txids(mut out, h)
+        return .Some(json_reply(out, TTL_LONG))
+    }
+    if what == "header" { return .Some(text_reply(200, hex_text(w.ix.header(h)), .Some(TTL_LONG))) }
+    if what == "raw" { return .Some(raw_reply(w.ix.raw_block(h), TTL_LONG)) }
+    let b = w.ix.block(h)
+    if what == "txid" {
+        if nth >= b.txs.to_u64() { fail not_there("tx index out of range") }
+        return .Some(text_reply(200, hash_text(w.ix.txid(b.first_tx + nth.to_u32())), .Some(TTL_LONG)))
+    }
+    let from = if n == 4 { parse_number(p[3], ANY_U32) ?? 0 } else { 0 }
+    if from % CHAIN_PAGE != 0 { fail bad_request("start index must be a multiple of $CHAIN_PAGE") }
+    if from >= b.txs.to_u64() { fail bad_request("start index out of range") }
+    let to = min_u64(from + CHAIN_PAGE, b.txs.to_u64())
+    let views: Vec<TxView> = []
+    for i in from..to { views.push(w.ix.tx_view(b.first_tx + i.to_u32())?) }
+    w.ix.push_txs(mut out, views, w.site.net)
+    .Some(json_reply(out, w.ix.ttl(at)))
+}
+
+/// The hash that the history of `text`, an address or a script hash, is filed under.
+fn script_key(kind: str, text: str, net: Network) -> [u8; 32] fails { Refusal } {
+    if kind == "address" {
+        let script = try { address_script(text, net)? } catch {
+            BadAddress.WrongNetwork => fail bad_request("Address on invalid network"),
+            BadAddress.UnknownPrefix => fail bad_request("tried to parse an unknown hrp"),
+            BadAddress.TooLong => fail bad_request("legacy address base58 string"),
+            BadAddress.NotBase58 => fail bad_request("base58 error"),
+            BadAddress.WrongLength => fail bad_request("legacy address base58 data"),
+            BadAddress.UnknownVersion => fail bad_request("legacy address base58 prefix"),
+        }
+        return std.crypto.sha256(script)
+    }
+    let raw = unhex(std.bytes.of_str(text)) ?? fail bad_request("Invalid scripthash")
+    if raw.len() != 32 { fail bad_request("Invalid scripthash") }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = raw[i] }
+    key
+}
+
+fn pool_views(ix: Index, live: std.sync.Mutex<Live>, key: [u8; 32]) -> Vec<TxView> fails { Stale, Truncated } {
+    live.with { l =>
+        l.expect(ix)?
+        let views: Vec<TxView> = []
+        for id in l.pool.history_page(Id { raw: key }, POOL_PAGE) {
+            if l.pool.tx_view(id)? is .Some(v) { views.push(move v) }
+        }
+        views
+    }
+}
+
+fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> fails { Refusal, Stale, Truncated } {
+    let n = p.len()
+    let txs = n >= 3 && p[2] == "txs"
+    let chain = txs && n >= 4 && p[3] == "chain"
+    let pool = txs && n == 4 && p[3] == "mempool"
+    let utxo = n == 3 && p[2] == "utxo"
+    if !(n == 2 || utxo || chain || pool || (txs && n == 3)) { return .None }
+    let key = script_key(p[0], p[1], w.site.net)?
+    let out = std.bytes.Bytes.new()
+    if n == 2 {
+        let confirmed = w.ix.stats(key)
+        let waiting = live.with { l =>
+            l.expect(w.ix)?
+            l.pool.stats(Id { raw: key })
+        }
+        // electrs sorts the names of this object.
+        out.push_byte('{')
+        if p[0] == "address" {
+            out.push_str("\"address\":")
+            std.json.push_str(mut out, p[1])
+            out.push_byte(',')
+        }
+        out.push_str("\"chain_stats\":")
+        push_stats(mut out, confirmed)
+        out.push_str(",\"mempool_stats\":")
+        push_stats(mut out, waiting)
+        if p[0] != "address" {
+            out.push_str(",\"scripthash\":")
+            std.json.push_str(mut out, p[1])
+        }
+        out.push_byte('}')
+        return .Some(json_reply(out, TTL_SHORT))
+    }
+    if utxo {
+        w.ix.push_utxos(mut out, find_utxos(w.ix, live, key, w.site.utxos_limit)?)
+        return .Some(json_reply(out, TTL_SHORT))
+    }
+    let views: Vec<TxView> = []
+    if !chain { views = pool_views(w.ix, live, key)? }
+    if !pool {
+        let after: Option<[u8; 32]> = if chain && n == 5 { unhex32(std.bytes.of_str(p[4]), true) } else { .None }
+        for tx in w.ix.history_page(key, after, CHAIN_PAGE) { views.push(w.ix.tx_view(tx)?) }
+    }
+    w.ix.push_txs(mut out, views, w.site.net)
+    .Some(json_reply(out, TTL_SHORT))
+}
+
+fn Worker.get_tx(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> fails { Refusal, Stale, Truncated } {
+    let n = p.len()
+    let what = if n > 2 { p[2] } else { "" }
+    let short = what == "hex" || what == "raw" || what == "status" || what == "merkle-proof" || what == "merkleblock-proof" || what == "outspends"
+    if !(n == 2 || (n == 3 && short) || (n == 4 && what == "outspend")) { return .None }
+    let id = parse_hash(p[1])?
+    let out = std.bytes.Bytes.new()
+    if what == "outspend" {
+        let vout = (parse_number(p[3], ANY_U32) ?? fail bad_request("Invalid number")).to_u32()
+        let spend = find_spends(w.ix, live, [OutPoint { id: id, vout: vout }])?[0]
+        w.ix.push_spend(mut out, spend)
+        let height: Option<u32> = if spend is .Some(s) { s.height } else { .None }
+        return .Some(json_reply(out, w.ix.ttl(height)))
+    }
+    let tx = w.ix.find_tx(id)
+    let height: Option<u32> = if tx is .Some(t) { .Some(w.ix.height_of(t)) } else { .None }
+    let ttl = w.ix.ttl(height)
+    if what == "status" {
+        w.ix.push_status(mut out, height)
+        return .Some(json_reply(out, ttl))
+    }
+    if what == "merkle-proof" || what == "merkleblock-proof" {
+        let t = tx ?? fail not_there("Transaction not found or is unconfirmed")
+        if what == "merkleblock-proof" { return .Some(text_reply(200, hex_text(w.ix.merkle_block(t).view_of()), .Some(ttl))) }
+        w.ix.push_merkle_proof(mut out, t)
+        return .Some(json_reply(out, ttl))
+    }
+    let v = find_view(w.ix, live, id)? ?? fail not_there("Transaction not found")
+    if what == "raw" { return .Some(raw_reply(v.raw, ttl)) }
+    if what == "hex" { return .Some(text_reply(200, hex_text(v.raw), .Some(ttl))) }
+    if what == "outspends" {
+        let all: Vec<OutPoint> = Vec.with_capacity(v.tx.outputs.len())
+        for i in 0..v.tx.outputs.len() { all.push(OutPoint { id: id, vout: i.to_u32() }) }
+        let spends = find_spends(w.ix, live, all)?
+        out.push_byte('[')
+        for i in 0..spends.len() {
+            if i > 0 { out.push_byte(',') }
+            w.ix.push_spend(mut out, spends[i])
+        }
+        out.push_byte(']')
+        return .Some(json_reply(out, TTL_SHORT))
+    }
+    w.ix.push_tx(mut out, v, w.site.net)
+    .Some(json_reply(out, ttl))
+}
+
+fn get_mempool(live: std.sync.Mutex<Live>, what: str, n: u64) -> Option<Reply> {
+    let out = std.bytes.Bytes.new()
+    let ttl = TTL_SHORT
+    if n == 1 {
+        live.with { l => l.pool.push_totals(mut out) }
+    } else if what == "txids" {
+        let ids = live.with { l => l.pool.txs.keys_view().to_vec() }
+        push_pool_ids(mut out, ids)
+    } else if what == "recent" {
+        live.with { l => l.pool.push_recent(mut out) }
+        ttl = TTL_RECENT
+    } else {
+        return .None
+    }
+    .Some(json_reply(out, ttl))
+}
+
+// Fees
+
+/// Asks bitcoind for fee estimates, in sat/vB. Targets that it has no estimate for are left out.
+fn Rpc.fee_estimates(mut r: Rpc) -> Vec<FeeEstimate> needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { RpcError } {
+    let targets: Vec<u32> = []
+    for t in 1u32..26 { targets.push(t) }
+    targets.push(144)
+    targets.push(504)
+    targets.push(1008)
+    let ask: Vec<str> = []
+    for t in targets { ask.push("[$t,\"ECONOMICAL\"]") }
+    let body = r.batch("estimatesmartfee", ask)?
+    let out: Vec<FeeEstimate> = []
+    try {
+        let all = std.json.Cursor.new(body.view_of())
+        let i: u64 = 0
+        while all.next_elem()? is .Some(one) {
+            if i >= targets.len() { break }
+            if rpc_result(one)?.get_field("feerate")? is .Some(rate) {
+                out.push(FeeEstimate { target: targets[i], rate: rate.as_f64()? * 100000.0 })
+            }
+            i = i + 1
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_answer(),
+        _ => ?,
+    }
+    out
+}
+
+/// Fetches new fee estimates when the last ones are too old. `now` is in nanoseconds.
+pub fn refresh_fees(mut r: Rpc, live: std.sync.Mutex<Live>, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { RpcError } {
+    let old = live.with { l =>
+        let old = l.fees_at == 0 || now > l.fees_at + FEES_NS
+        if old { l.fees_at = now }
+        old
+    }
+    if !old { return }
+    let fresh = try { r.fee_estimates()? } catch {
+        // The old ones are better than none.
+        RpcError.Refused { .. } => return,
+        _ => ?,
+    }
+    // Older versions of bitcoind, and some tests' stand-ins, leave it out.
+    let relay = try {
+        let body = r.call("getnetworkinfo", "[]")?
+        rpc_result(std.json.Cursor.new(body.view_of()))?.field("relayfee")?.as_f64()? * 100000.0
+    } catch {
+        RpcError.Down { message } => fail RpcError.Down { message: message },
+        _ => 1.0,
+    }
+    live.with { l =>
+        l.fees = fresh.clone()
+        l.relay_fee = relay
+    }
+}
+
+fn fees_reply(live: std.sync.Mutex<Live>) -> Reply {
+    let fees = live.with { l => l.fees.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..fees.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("\"${fees[i].target}\":")
+        push_float(mut out, fees[i].rate)
+    }
+    out.push_byte('}')
+    json_reply(out, TTL_SHORT)
+}
+
+// Sending transactions
+
+/// Shows transactions that bitcoind just accepted, without waiting for the next look at its
+/// mempool.
+fn Worker.show(mut w: Worker, live: std.sync.Mutex<Live>, raws: Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Clock } {
+    let tries: u32 = 0
+    while tries < TRIES {
+        tries = tries + 1
+        if w.refresh(live) {
+            if admit(w.ix, live, raws.clone(), ANY_SEQ) { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Sends a transaction, and returns its txid.
+fn Worker.send_tx(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, tx: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RpcError } {
+    let params = std.bytes.Bytes.with_capacity(tx.len() + 4)
+    params.push_byte('[')
+    std.json.push_str(mut params, tx)
+    params.push_byte(']')
+    let body = r.call("sendrawtransaction", params.into_str_lossy())?
+    let txid = hash_text(rpc_hash(rpc_result(std.json.Cursor.new(body.view_of()))?)?)
+    if unhex(std.bytes.of_str(tx)) is .Some(raw) { w.show(live, [move raw]) }
+    txid
+}
+
+fn Worker.broadcast(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, tx: str) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refusal } {
+    let txid = try { w.send_tx(mut r, live, tx)? } catch {
+        RpcError.Refused { code, message } => fail bad_request("sendrawtransaction RPC error $code: $message"),
+        RpcError.Down { message } => fail bad_request("Connection error: $message"),
+    }
+    text_reply(200, txid, .Some(0))
+}
+
+/// A rate from the query string, the way bitcoind gets it.
+fn rate_param(query: str, name: str) -> Option<str> fails { Refusal } {
+    let .Some(text) = query_value(query, name) else { return .None }
+    let x = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail bad_request("Invalid $name") }
+    .Some(std.text.fmt_f64_fixed(x, 8))
+}
+
+/// Sends transactions that depend on each other, and appends bitcoind's answer.
+fn Worker.send_package(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, txs: Vec<str>, rate: Option<str>, burn: Option<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refusal, RpcError, std.json.Bad } {
+    if txs.len() > PACKAGE_LIMIT { fail bad_request("Exceeded maximum of $PACKAGE_LIMIT transactions") }
+    let raws: Vec<Vec<u8>> = []
+    let params = std.bytes.Bytes.new()
+    params.push_str("[[")
+    for i in 0..txs.len() {
+        if txs[i].len() < 120 || txs[i].len() >= 800000 { fail bad_request("Invalid transaction size for item $i") }
+        raws.push(unhex(std.bytes.of_str(txs[i])) ?? fail bad_request("Invalid transaction hex for item $i"))
+        if i > 0 { params.push_byte(',') }
+        std.json.push_str(mut params, txs[i])
+    }
+    params.push_byte(']')
+    if rate is .Some(x) { params.push_str(",\"$x\"") } else if burn is .Some(_) { params.push_str(",null") }
+    if burn is .Some(b) { params.push_str(",\"$b\"") }
+    params.push_byte(']')
+    let body = r.call("submitpackage", params.into_str_lossy())?
+    let accepted = push_package(mut out, rpc_result(std.json.Cursor.new(body.view_of()))?)?
+    let shown: Vec<Vec<u8>> = []
+    for raw in move raws {
+        let at: u64 = 0
+        let id = try { take_tx(raw, mut at)?.txid(raw) } catch { Truncated { .. } => continue }
+        if accepted.contains(hash_text(id)) { shown.push(move raw) }
+    }
+    if shown.len() > 0 { w.show(live, shown) }
+}
+
+fn Worker.submit_package(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, q: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refusal } {
+    let text = body_text(q)?
+    let txs: Vec<str> = []
+    let whole = try {
+        let all = std.json.Cursor.new(std.bytes.of_str(text))
+        while all.next_elem()? is .Some(one) { txs.push(one.as_str()?) }
+        all.at_end()
+    } catch { std.json.Bad { .. } => false }
+    if !whole { fail bad_request("Invalid JSON: expected an array of strings") }
+    let rate = rate_param(q.query, "maxfeerate")?
+    let burn = rate_param(q.query, "maxburnamount")?
+    let out = std.bytes.Bytes.new()
+    try { w.send_package(mut r, live, txs, rate, burn, mut out)? } catch {
+        // electrs shows no more than this either.
+        RpcError.Refused { .. } => fail bad_request("RPC error"),
+        RpcError.Down { .. } => fail bad_request("Connection error"),
+        std.json.Bad { .. } => fail bad_request("Connection error"),
+        _ => ?,
+    }
+    json_reply(out, TTL_SHORT)
+}
+
+/// Appends the member `name` of `from`, or null when it is not there. Numbers are written the way
+/// electrs does.
+fn push_member(mut out: std.bytes.Bytes, from: std.json.Cursor, name: str) fails { std.json.Bad } {
+    out.push_str("\"$name\":")
+    let .Some(v) = from.get_field(name)? else {
+        out.push_str("null")
+        return
+    }
+    let kind = v.kind()?
+    if kind == .Number && name != "vsize" { push_float(mut out, v.as_f64()?) } else { out.push_bytes(v.raw()?) }
+}
+
+/// Appends bitcoind's answer to `submitpackage`, and returns the txids that it accepted.
+fn push_package(mut out: std.bytes.Bytes, result: std.json.Cursor) -> Map<str, bool> fails { std.json.Bad } {
+    let accepted: Map<str, bool> = Map.new()
+    out.push_byte('{')
+    push_member(mut out, result, "package_msg")?
+    out.push_str(",\"tx-results\":{")
+    let all = result.field("tx-results")?
+    let first = true
+    while all.next_field()? is .Some(one) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('"')
+        out.push_bytes(one.key_raw)
+        out.push_byte('"')
+        out.push_str(":{")
+        push_member(mut out, one.value, "txid")?
+        out.push_byte(',')
+        push_member(mut out, one.value, "other-wtxid")?
+        out.push_byte(',')
+        push_member(mut out, one.value, "vsize")?
+        out.push_str(",\"fees\":")
+        if one.value.get_field("fees")? is .Some(fees) {
+            out.push_byte('{')
+            push_member(mut out, fees, "base")?
+            out.push_byte(',')
+            push_member(mut out, fees, "effective-feerate")?
+            out.push_byte(',')
+            push_member(mut out, fees, "effective-includes")?
+            out.push_byte('}')
+        } else {
+            out.push_str("null")
+        }
+        out.push_byte(',')
+        push_member(mut out, one.value, "error")?
+        out.push_byte('}')
+        if one.value.get_field("error")? is .None { accepted.insert(one.value.field("txid")?.as_str()?, true) }
+    }
+    out.push_str("},")
+    push_member(mut out, result, "replaced-transactions")?
+    out.push_byte('}')
+    accepted
+}
+
+// Metrics
+
+/// The numbers for monitoring, in Prometheus's text format.
+fn metrics_page(ix: Index, live: std.sync.Mutex<Live>) -> Reply fails { Stale } {
+    let (count, vsize) = live.with { l =>
+        l.expect(ix)?
+        let n = l.pool.txs.len()
+        (n, l.pool.vsize)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("# HELP tip_height Height of the newest block in the index\n# TYPE tip_height gauge\ntip_height ${ix.height_count() - 1}\n")
+    out.push_str("# HELP indexed_txs Number of confirmed transactions in the index\n# TYPE indexed_txs gauge\nindexed_txs ${ix.tx_count()}\n")
+    out.push_str("# HELP mempool_txs Number of unconfirmed transactions\n# TYPE mempool_txs gauge\nmempool_txs $count\n")
+    out.push_str("# HELP mempool_vsize Size of the unconfirmed transactions in vbytes, as of the last count\n# TYPE mempool_vsize gauge\nmempool_vsize $vsize\n")
+    Reply { status: 200, kind: "text/plain; version=0.0.4", ttl: .None, body: out }
+}

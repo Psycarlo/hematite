@@ -1,0 +1,160 @@
+// Joins neighbouring segments into one. Rows keep their bytes; only the block rows change, when
+// small block files are joined too.
+namespace hematite
+
+/// Output bytes on their way to a file.
+struct Sink { buf: std.bytes.Bytes, written: u64 }
+
+const SINK_BYTES: u64 = 1048576
+
+fn Sink.len(s: Sink) -> u64 { s.written + s.buf.len() }
+
+fn Sink.flush(mut s: Sink, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, s.buf.view_of())?
+    s.written = s.written + s.buf.len()
+    s.buf.clear()
+}
+
+fn Sink.put(mut s: Sink, fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data.len < SINK_BYTES {
+        s.buf.push_bytes(data)
+        if s.buf.len() >= SINK_BYTES { s.flush(fd)? }
+    } else {
+        s.flush(fd)?
+        std.sys.Fs.write_all(fd, data)?
+        s.written = s.written + data.len
+    }
+}
+
+fn Sink.pad_to(mut s: Sink, end: u64) {
+    while s.len() < end { s.buf.push_byte(0) }
+}
+
+/// Where a block file's bytes went when files were joined.
+@derive(Copy)
+pub struct Moved { from: u32, to: u32, base: u64 }
+
+/// One sorted table across the merged segments: `at[i]..end[i]` are the bytes left in segment i.
+struct Runs { at: Vec<u64>, end: Vec<u64> }
+
+/// Merges sorted rows by their leading u64, or by the leading two when `wide`. Equal keys keep
+/// the order of the segments, which is the order of the chain.
+fn merge_runs(parts: [Segment], move runs: Runs, stride: u64, wide: bool, fd: std.os.Fd, mut out: Sink) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = parts.len
+    let heads: Vec<u64> = []
+    let seconds: Vec<u64> = []
+    for i in 0..n {
+        let live = runs.at[i] < runs.end[i]
+        let raw = parts[i].table.view_of()
+        heads.push(if live { std.bytes.load_u64_le(raw, runs.at[i]) } else { 0 })
+        seconds.push(if live && wide { std.bytes.load_u64_le(raw, runs.at[i] + 8) } else { 0 })
+    }
+    loop {
+        let best = n
+        for i in 0..n {
+            if runs.at[i] >= runs.end[i] { continue }
+            if best == n || heads[i] < heads[best] || (heads[i] == heads[best] && seconds[i] < seconds[best]) { best = i }
+        }
+        if best == n { break }
+        let raw = parts[best].table.view_of()
+        let at = runs.at[best]
+        out.buf.push_bytes(raw[at..at + stride])
+        if out.buf.len() >= SINK_BYTES { out.flush(fd)? }
+        at = at + stride
+        runs.at[best] = at
+        if at < runs.end[best] {
+            heads[best] = std.bytes.load_u64_le(raw, at)
+            if wide { seconds[best] = std.bytes.load_u64_le(raw, at + 8) }
+        }
+    }
+}
+
+fn merged_layout(parts: [Segment]) -> Layout {
+    let blocks: u32 = 0
+    let txs: u32 = 0
+    let spends: u64 = 0
+    let rows: u64 = 0
+    for i in 0..parts.len {
+        let l = parts[i].layout
+        blocks = blocks + l.blocks
+        txs = txs + l.txs
+        spends = spends + l.spends
+        rows = rows + l.rows
+    }
+    Layout.new(parts[0].layout.from, blocks, parts[0].layout.first_tx, txs, spends, rows)
+}
+
+/// Writes the table of the segment that replaces `parts` to `fd`.
+pub fn write_merged(parts: [Segment], moved: Vec<Moved>, fd: std.os.Fd) -> Layout needs { std.sys.Fs } fails { std.sys.IoError } {
+    let l = merged_layout(parts)
+    let out = Sink { buf: std.bytes.Bytes.with_capacity(SINK_BYTES + 256), written: 0 }
+    l.push_header(mut out.buf)
+    for i in 0..parts.len {
+        let raw = parts[i].table.view_of()
+        for b in 0..parts[i].layout.blocks {
+            let at = parts[i].layout.blocks_at + b.to_u64() * BLOCK_ROW
+            let row = load_block_row(raw, at)
+            for m in moved {
+                if m.from == row.file {
+                    row.file = m.to
+                    row.at = row.at + m.base
+                    break
+                }
+            }
+            push_block_row(mut out.buf, row, raw[at + 32..at + 32 + HEADER_LEN])
+            if out.buf.len() >= SINK_BYTES { out.flush(fd)? }
+        }
+    }
+    for i in 0..parts.len {
+        let p = parts[i].layout
+        out.put(fd, parts[i].table.view_of()[p.txids_at..p.txids_at + p.txs.to_u64() * TXID_ROW])?
+    }
+    for i in 0..parts.len {
+        let p = parts[i].layout
+        out.put(fd, parts[i].table.view_of()[p.offsets_at..p.offsets_at + p.txs.to_u64() * OFFSET_ROW])?
+    }
+    out.pad_to(l.tx_index_at)
+    let runs = Runs { at: [], end: [] }
+    for i in 0..parts.len {
+        let p = parts[i].layout
+        runs.at.push(p.tx_index_at)
+        runs.end.push(p.tx_index_at + p.txs.to_u64() * KEY_ROW)
+    }
+    merge_runs(parts, move runs, KEY_ROW, false, fd, mut out)?
+    out.pad_to(l.block_index_at)
+    let runs = Runs { at: [], end: [] }
+    for i in 0..parts.len {
+        let p = parts[i].layout
+        runs.at.push(p.block_index_at)
+        runs.end.push(p.block_index_at + p.blocks.to_u64() * KEY_ROW)
+    }
+    merge_runs(parts, move runs, KEY_ROW, false, fd, mut out)?
+    out.pad_to(l.spends_at)
+    let runs = Runs { at: [], end: [] }
+    for i in 0..parts.len {
+        let p = parts[i].layout
+        runs.at.push(p.spends_at)
+        runs.end.push(p.spends_at + p.spends * SPEND_ROW)
+    }
+    merge_runs(parts, move runs, SPEND_ROW, false, fd, mut out)?
+    let runs = Runs { at: [], end: [] }
+    for i in 0..parts.len {
+        let p = parts[i].layout
+        runs.at.push(p.rows_at)
+        runs.end.push(p.rows_at + p.rows * HISTORY_ROW)
+    }
+    merge_runs(parts, move runs, HISTORY_ROW, true, fd, mut out)?
+    out.flush(fd)?
+    l
+}
+
+/// The block files that a segment's blocks are in, in chain order.
+pub fn Segment.files(s: Segment) -> Vec<u32> {
+    let raw = s.table.view_of()
+    let out: Vec<u32> = []
+    for b in 0..s.layout.blocks {
+        let id = std.bytes.load_u32_le(raw, s.layout.blocks_at + b.to_u64() * BLOCK_ROW + 120)
+        if out.len() == 0 || out[out.len() - 1] != id { out.push(id) }
+    }
+    out
+}

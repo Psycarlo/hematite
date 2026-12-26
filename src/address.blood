@@ -1,0 +1,247 @@
+// Addresses: base58check for legacy scripts, bech32 and bech32m for witness programs.
+namespace hematite
+
+@derive(Copy, Eq)
+pub enum Network { Mainnet, Testnet3, Testnet4, Signet, Regtest }
+
+fn bech32_prefix(net: Network) -> str {
+    match net {
+        .Mainnet => "bc",
+        .Regtest => "bcrt",
+        .Testnet3 | .Testnet4 | .Signet => "tb",
+    }
+}
+
+fn p2pkh_version(net: Network) -> u8 { if net == .Mainnet { 0 } else { 111 } }
+
+fn p2sh_version(net: Network) -> u8 { if net == .Mainnet { 5 } else { 196 } }
+
+const BASE58: [u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+const BECH32: [u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+/// Appends version, hash and checksum in base58.
+fn push_base58check(mut out: std.bytes.Bytes, version: u8, hash: [u8]) {
+    let data = std.bytes.Bytes.with_capacity(25)
+    data.push_byte(version)
+    data.push_bytes(hash)
+    let sum = sha256d(data.view_of())
+    data.push_bytes(sum[0..4])
+    // Base-58 digits, least significant first.
+    let digits: Vec<u8> = []
+    for i in 0..data.len() {
+        let carry = data.byte(i).to_u32()
+        for d in 0..digits.len() {
+            carry = carry + digits[d].to_u32() * 256
+            digits[d] = (carry % 58).to_u8()
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+    for i in 0..data.len() {
+        if data.byte(i) != 0 { break }
+        out.push_byte('1')
+    }
+    for d in 0..digits.len() { out.push_byte(BASE58[digits[digits.len() - 1 - d].to_u64()]) }
+}
+
+/// Decodes base58check into version and payload.
+fn base58check(text: [u8]) -> Option<Vec<u8>> {
+    if text.len == 0 || text.len > 60 { return .None }
+    // Base-256 digits, least significant first.
+    let bytes: Vec<u8> = []
+    for i in 0..text.len {
+        let .Some(v) = index_of(BASE58, text[i]) else { return .None }
+        let carry = v.to_u32()
+        for d in 0..bytes.len() {
+            carry = carry + bytes[d].to_u32() * 58
+            bytes[d] = carry.to_u8()
+            carry = carry >> 8
+        }
+        while carry > 0 {
+            bytes.push(carry.to_u8())
+            carry = carry >> 8
+        }
+    }
+    for i in 0..text.len {
+        if text[i] != '1' { break }
+        bytes.push(0)
+    }
+    bytes.reverse()
+    if bytes.len() < 5 { return .None }
+    let body = bytes.len() - 4
+    let sum = sha256d(bytes[0..body])
+    if !std.bytes.eq(sum[0..4], bytes[body..bytes.len()]) { return .None }
+    bytes.truncate(body)
+    .Some(bytes)
+}
+
+fn index_of(alphabet: [u8], c: u8) -> Option<u64> {
+    for i in 0..alphabet.len {
+        if alphabet[i] == c { return .Some(i) }
+    }
+    .None
+}
+
+const BECH32_ONE: u32 = 1
+const BECH32M_ONE: u32 = 0x2bc830a3
+
+fn polymod_step(sum: u32, value: u8) -> u32 {
+    let top = sum >> 25
+    let next = ((sum & 0x1ffffff) << 5) ^ value.to_u32()
+    if top & 1 != 0 { next = next ^ 0x3b6a57b2 }
+    if top & 2 != 0 { next = next ^ 0x26508e6d }
+    if top & 4 != 0 { next = next ^ 0x1ea119fa }
+    if top & 8 != 0 { next = next ^ 0x3d4233dd }
+    if top & 16 != 0 { next = next ^ 0x2a1462b3 }
+    next
+}
+
+fn prefix_sum(prefix: [u8]) -> u32 {
+    let sum: u32 = 1
+    for i in 0..prefix.len { sum = polymod_step(sum, prefix[i] >> 5) }
+    sum = polymod_step(sum, 0)
+    for i in 0..prefix.len { sum = polymod_step(sum, prefix[i] & 31) }
+    sum
+}
+
+fn push_segwit(mut out: std.bytes.Bytes, prefix: str, version: u8, program: [u8]) {
+    let words: Vec<u8> = Vec.with_capacity(72)
+    words.push(version)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for i in 0..program.len {
+        acc = ((acc & 0xff) << 8) | program[i].to_u32()
+        bits = bits + 8
+        while bits >= 5 {
+            bits = bits - 5
+            words.push(((acc >> bits) & 31).to_u8())
+        }
+    }
+    if bits > 0 { words.push(((acc << (5 - bits)) & 31).to_u8()) }
+    let sum = prefix_sum(std.bytes.of_str(prefix))
+    for i in 0..words.len() { sum = polymod_step(sum, words[i]) }
+    for _ in 0..6 { sum = polymod_step(sum, 0) }
+    sum = sum ^ (if version == 0 { BECH32_ONE } else { BECH32M_ONE })
+    out.push_str(prefix)
+    out.push_byte('1')
+    for i in 0..words.len() { out.push_byte(BECH32[words[i].to_u64()]) }
+    for i in 0..6 { out.push_byte(BECH32[((sum >> (5 * (5 - i)).to_u32()) & 31).to_u64()]) }
+}
+
+/// Appends the address that pays to `script`; false when the script has none.
+pub fn push_address(mut out: std.bytes.Bytes, script: [u8], net: Network) -> bool {
+    if is_p2pkh(script) {
+        push_base58check(mut out, p2pkh_version(net), script[3..23])
+        return true
+    }
+    if is_p2sh(script) {
+        push_base58check(mut out, p2sh_version(net), script[2..22])
+        return true
+    }
+    let .Some(version) = witness_version(script) else { return false }
+    let program = script[2..script.len]
+    if version == 0 && program.len != 20 && program.len != 32 { return false }
+    push_segwit(mut out, bech32_prefix(net), version, program)
+    true
+}
+
+/// Why a string is not an address of this network.
+@derive(Copy)
+pub enum BadAddress {
+    WrongNetwork
+    /// Segwit, but of no network of Bitcoin.
+    UnknownPrefix
+    // Not segwit, and as an older address:
+    TooLong
+    NotBase58
+    WrongLength
+    UnknownVersion
+}
+
+/// The output script of `text`.
+pub fn address_script(text: str, net: Network) -> Vec<u8> fails { BadAddress } {
+    let raw = std.bytes.of_str(text)
+    let split: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw[i] == '1' { split = .Some(i) }
+    }
+    if split is .Some(at) {
+        if segwit_script(raw, at) is .Some(script) {
+            let prefix = raw[0..at].to_vec()
+            for i in 0..prefix.len() { prefix[i] = lower(prefix[i]) }
+            if std.bytes.eq(prefix, std.bytes.of_str(bech32_prefix(net))) { return script }
+            let known = std.bytes.eq(prefix, b"bc") || std.bytes.eq(prefix, b"tb") || std.bytes.eq(prefix, b"bcrt")
+            fail if known { BadAddress.WrongNetwork } else { BadAddress.UnknownPrefix }
+        }
+    }
+    if raw.len() > 50 { fail BadAddress.TooLong }
+    let .Some(data) = base58check(raw) else { fail BadAddress.NotBase58 }
+    if data.len() != 21 { fail BadAddress.WrongLength }
+    let version = data[0]
+    if version != 0 && version != 5 && version != 111 && version != 196 { fail BadAddress.UnknownVersion }
+    let script = std.bytes.Bytes.with_capacity(25)
+    if version == p2pkh_version(net) {
+        script.push_bytes(b"\x76\xa9\x14")
+        script.push_bytes(data[1..21])
+        script.push_bytes(b"\x88\xac")
+        return script.into_vec()
+    }
+    if version == p2sh_version(net) {
+        script.push_bytes(b"\xa9\x14")
+        script.push_bytes(data[1..21])
+        script.push_byte(0x87)
+        return script.into_vec()
+    }
+    fail BadAddress.WrongNetwork
+}
+
+fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Decodes a segwit address whose separator is at `split`.
+fn segwit_script(raw: [u8], split: u64) -> Option<Vec<u8>> {
+    // Separator, version, six checksum words; and 90 characters at most.
+    if raw.len > 90 || raw.len < split + 8 || split == 0 || split > 83 { return .None }
+    let has_lower = false
+    let has_upper = false
+    let text: Vec<u8> = Vec.with_capacity(raw.len)
+    for i in 0..raw.len {
+        if raw[i] < 33 || raw[i] > 126 { return .None }
+        if raw[i] >= 'a' && raw[i] <= 'z' { has_lower = true }
+        if raw[i] >= 'A' && raw[i] <= 'Z' { has_upper = true }
+        text.push(lower(raw[i]))
+    }
+    if has_lower && has_upper { return .None }
+    let sum = prefix_sum(text[0..split])
+    let words: Vec<u8> = Vec.with_capacity(raw.len)
+    for i in split + 1..text.len() {
+        let .Some(v) = index_of(BECH32, text[i]) else { return .None }
+        words.push(v.to_u8())
+        sum = polymod_step(sum, v.to_u8())
+    }
+    let version = words[0]
+    if version > 16 { return .None }
+    if sum != (if version == 0 { BECH32_ONE } else { BECH32M_ONE }) { return .None }
+    let program: Vec<u8> = Vec.with_capacity(40)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for i in 1..words.len() - 6 {
+        acc = ((acc & 0xfff) << 5) | words[i].to_u32()
+        bits = bits + 5
+        if bits >= 8 {
+            bits = bits - 8
+            program.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    // Padding: fewer than five bits, all zero.
+    if bits >= 5 || (acc & ((1 << bits) - 1)) != 0 { return .None }
+    let n = program.len()
+    if n < 2 || n > 40 || (version == 0 && n != 20 && n != 32) { return .None }
+    let script: Vec<u8> = Vec.with_capacity(n + 2)
+    script.push(if version == 0 { 0 } else { version + 0x50 })
+    script.push(n.to_u8())
+    script.append_copy(program)
+    .Some(script)
+}

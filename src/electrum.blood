@@ -1,0 +1,682 @@
+// The Electrum protocol, version 1.4: JSON-RPC over a plain connection, one message a line.
+// What the messages say follows https://electrum-protocol.readthedocs.io, and Blockstream's electrs
+// where that leaves a choice.
+namespace hematite
+
+const PROTOCOL: str = "1.4"
+
+/// The longest line a client may send. Any transaction that bitcoind relays fits.
+const MAX_LINE: u64 = 2000000
+
+/// The most requests in one array.
+const MAX_BATCH: u64 = 20
+
+/// The most headers in one reply.
+const MAX_HEADERS: u64 = 2016
+
+/// Why a request failed, as JSON-RPC puts it.
+pub struct Fault { code: i64, message: str }
+
+fn wrong_params(message: str) -> Fault { Fault { code: -32602, message: message.clone() } }
+
+fn trouble(message: str) -> Fault { Fault { code: -32603, message: message.clone() } }
+
+fn too_long() -> Fault { Fault { code: 1, message: "Too many history entries" } }
+
+/// A request, taken apart.
+pub struct Call {
+    /// The JSON text of the id, which goes back as it came.
+    id: Vec<u8>,
+    method: str,
+    /// The JSON text of each parameter.
+    params: Vec<Vec<u8>>,
+}
+
+enum Heard { Asked { call: Call }, Nonsense { id: Vec<u8> } }
+
+/// Takes a request apart. `raw` is a whole JSON value.
+fn parse_call(raw: [u8]) -> Heard {
+    let id: Vec<u8> = b"null".to_vec()
+    try {
+        let c = std.json.Cursor.new(raw)
+        if c.kind()? != .Object { return .Nonsense { id: id } }
+        let method: Option<str> = .None
+        let params: Vec<Vec<u8>> = []
+        let sound = true
+        let named = false
+        while c.next_field()? is .Some(f) {
+            let v = f.value
+            if f.key_eq("id") {
+                id = v.raw()?.to_vec()
+                named = true
+            } else if f.key_eq("method") {
+                if v.kind()? == .Str { method = .Some(v.as_str()?) }
+            } else if f.key_eq("params") {
+                if v.kind()? == .Array {
+                    params = []
+                    while v.next_elem()? is .Some(p) { params.push(p.raw()?.to_vec()) }
+                } else {
+                    sound = false
+                }
+            }
+        }
+        let .Some(m) = method else { return .Nonsense { id: id } }
+        if !named || !sound { return .Nonsense { id: id } }
+        .Asked { call: Call { id: id, method: m, params: params } }
+    } catch { std.json.Bad { .. } => .Nonsense { id: b"null".to_vec() } }
+}
+
+fn answer_text(id: [u8], result: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(result.len + id.len + 40)
+    out.push_str("{\"id\":")
+    out.push_bytes(id)
+    out.push_str(",\"jsonrpc\":\"2.0\",\"result\":")
+    out.push_bytes(result)
+    out.push_byte('}')
+    out
+}
+
+fn fault_text(id: [u8], f: Fault) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":{\"code\":${f.code},\"message\":")
+    std.json.push_str(mut out, f.message)
+    out.push_str("},\"id\":")
+    out.push_bytes(id)
+    out.push_str(",\"jsonrpc\":\"2.0\"}")
+    out
+}
+
+// Parameters
+
+fn Call.number(c: Call, i: u64, name: str) -> u64 fails { Fault } {
+    if i >= c.params.len() { fail wrong_params("missing $name") }
+    number_of(c.params[i]) ?? fail wrong_params("non-integer $name")
+}
+
+fn Call.number_or(c: Call, i: u64, name: str, otherwise: u64) -> u64 fails { Fault } {
+    if i >= c.params.len() { otherwise } else { c.number(i, name)? }
+}
+
+fn Call.flag(c: Call, i: u64, complaint: str) -> bool fails { Fault } {
+    if i >= c.params.len() { return false }
+    let text: [u8] = c.params[i]
+    if text == b"true" { true } else if text == b"false" { false } else { fail wrong_params(complaint) }
+}
+
+fn Call.text(c: Call, i: u64, name: str) -> str fails { Fault } {
+    if i >= c.params.len() { fail wrong_params("missing $name") }
+    try {
+        let v = std.json.Cursor.new(c.params[i])
+        if v.kind()? != .Str { fail wrong_params("non-string $name") }
+        v.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail wrong_params("non-string $name"),
+        _ => ?,
+    }
+}
+
+/// A txid or script hash, which are both written in reverse.
+fn Call.hash(c: Call) -> [u8; 32] fails { Fault } {
+    unhex32(std.bytes.of_str(c.text(0, "hash")?), true) ?? fail wrong_params("non-hex hash")
+}
+
+/// Whether bitcoind has a part in the answer.
+pub fn Call.is_errand(c: Call) -> bool {
+    c.method == "blockchain.transaction.broadcast" || c.method == "blockchain.transaction.broadcast_package"
+}
+
+// Histories
+
+/// A transaction in the history of a script. An unconfirmed one has a fee and the height 0, or -1
+/// when it also spends something unconfirmed.
+@derive(Copy)
+struct HistoryLine { id: [u8; 32], height: i64, fee: Option<u64> }
+
+/// Whether one of the transaction's inputs is from the mempool.
+fn Mempool.has_loose_parent(m: Mempool, t: MemTx) -> bool {
+    let at: u64 = 0
+    let parts = try { take_tx(t.raw, mut at)? } catch { Truncated { .. } => return false }
+    for i in 0..parts.inputs.len() {
+        if m.txs.contains(Id { raw: parts.inputs[i].prev_txid(t.raw) }) { return true }
+    }
+    false
+}
+
+/// The order in which the protocol lists unconfirmed transactions.
+fn loose_order(a: HistoryLine, b: HistoryLine) -> std.Ordering {
+    if a.height != b.height { return if a.height > b.height { .Less } else { .Greater } }
+    // As the txids are written, so from the last byte.
+    for i in 0..32 {
+        let x = a.id[31 - i]
+        let y = b.id[31 - i]
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+/// The script's unconfirmed transactions. Refuses more than `limit` of them.
+fn loose_history(ix: Index, live: std.sync.Mutex<Live>, script: [u8; 32], limit: u64) -> Vec<HistoryLine> fails { Stale, Fault } {
+    let out: Vec<HistoryLine> = live.with { l =>
+        l.expect(ix)?
+        let ids = l.pool.history_page(Id { raw: script }, limit + 1)
+        if ids.len() > limit { fail too_long() }
+        let out: Vec<HistoryLine> = []
+        for id in ids {
+            let .Some(e) = l.pool.txs.get_view(id) else { continue }
+            out.push(HistoryLine { id: id.raw, height: if l.pool.has_loose_parent(e.tx) { -1 } else { 0 }, fee: .Some(e.tx.fee) })
+        }
+        out
+    }
+    out.sort_unstable_by { a, b => loose_order(a, b) }
+    out
+}
+
+/// The script's transactions: those in the chain in its order, then the unconfirmed ones. Refuses
+/// more than `limit` of them.
+fn script_history(ix: Index, live: std.sync.Mutex<Live>, script: [u8; 32], limit: u64) -> Vec<HistoryLine> fails { Stale, Fault } {
+    let out: Vec<HistoryLine> = []
+    for r in ix.history(script) {
+        let last: Option<u32> = .None
+        for i in r.from..r.to {
+            let tx = ix.history_row(r.segment, i).tx
+            if last == .Some(tx) { continue }
+            last = .Some(tx)
+            if out.len() == limit { fail too_long() }
+            out.push(HistoryLine { id: ix.txid(tx), height: ix.height_of(tx).to_i64(), fee: .None })
+        }
+    }
+    for line in loose_history(ix, live, script, limit - out.len())? { out.push(line) }
+    out
+}
+
+/// What the protocol calls the status of a script: a hash of its history.
+fn status_of(lines: Vec<HistoryLine>) -> Option<Id> {
+    if lines.len() == 0 { return .None }
+    let text = std.bytes.Bytes.with_capacity(lines.len() * 74)
+    for line in lines {
+        push_hash(mut text, line.id)
+        text.push_str(":${line.height}:")
+    }
+    .Some(Id { raw: std.crypto.sha256(text.view_of()) })
+}
+
+/// The status of `script` as of now.
+fn Worker.status(w: Worker, live: std.sync.Mutex<Live>, script: Id) -> Option<Id> fails { Stale, Fault } {
+    status_of(script_history(w.ix, live, script.raw, w.site.history_limit)?)
+}
+
+fn push_status_text(mut out: std.bytes.Bytes, status: Option<Id>) {
+    if status is .Some(s) { push_quoted_hex(mut out, s.raw) } else { out.push_str("null") }
+}
+
+fn push_history(mut out: std.bytes.Bytes, lines: Vec<HistoryLine>) {
+    out.push_byte('[')
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        if lines[i].fee is .Some(fee) { out.push_str("\"fee\":$fee,") }
+        out.push_str("\"height\":${lines[i].height},\"tx_hash\":")
+        push_quoted_hash(mut out, lines[i].id)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+// Headers
+
+fn Index.push_tip(ix: Index, mut out: std.bytes.Bytes) {
+    let height = ix.height_count() - 1
+    out.push_str("{\"height\":$height,\"hex\":")
+    push_quoted_hex(mut out, ix.header(height))
+    out.push_byte('}')
+}
+
+/// Header hashes are proven in a Merkle tree over all of them. Whole parts of the tree with this
+/// many leaves are kept, 2 to the power `CHUNK_LEVELS`.
+const CHUNK: u32 = 1024
+const CHUNK_LEVELS: u64 = 10
+
+/// The root of the tree over one chunk of headers. The last header stands for all of them.
+@derive(Copy)
+pub struct ChunkRoot { last: [u8; 32], root: [u8; 32] }
+
+fn Index.header_levels(ix: Index, from: u32, to: u32) -> Vec<Vec<[u8; 32]>> {
+    let hashes: Vec<[u8; 32]> = Vec.with_capacity((to - from).to_u64())
+    for h in from..to { hashes.push(ix.block(h).hash) }
+    merkle_levels(hashes)
+}
+
+fn Worker.chunk_root(mut w: Worker, k: u32) -> [u8; 32] {
+    let last = w.ix.block((k + 1) * CHUNK - 1).hash
+    let at = k.to_u64()
+    if at < w.chunks.len() && w.chunks[at].last == last { return w.chunks[at].root }
+    let levels = w.ix.header_levels(k * CHUNK, (k + 1) * CHUNK)
+    let fresh = ChunkRoot { last: last, root: levels[levels.len() - 1][0] }
+    // Chunks are asked for in order, so there is never a gap.
+    if at < w.chunks.len() { w.chunks[at] = fresh } else { w.chunks.push(fresh) }
+    fresh.root
+}
+
+fn hash_with_itself(x: [u8; 32]) -> [u8; 32] {
+    let pair = std.bytes.Bytes.with_capacity(64)
+    pair.push_bytes(x)
+    pair.push_bytes(x)
+    sha256d(pair.view_of())
+}
+
+/// The root of the Merkle tree over the hashes of the headers from 0 to `last`, and the branch for
+/// the one at `height`.
+fn Worker.header_proof(mut w: Worker, height: u32, last: u32) -> (Vec<[u8; 32]>, [u8; 32]) {
+    let n = last + 1
+    if n <= CHUNK {
+        let levels = w.ix.header_levels(0, n)
+        return (merkle_branch(levels, height.to_u64()), levels[levels.len() - 1][0])
+    }
+    let branch: Vec<[u8; 32]> = []
+    let tops: Vec<[u8; 32]> = []
+    let mine = height / CHUNK
+    for k in 0..(last / CHUNK + 1) {
+        let whole = (k + 1) * CHUNK <= n
+        if whole && k != mine {
+            tops.push(w.chunk_root(k))
+            continue
+        }
+        if whole { let _ = w.chunk_root(k) }
+        let levels = w.ix.header_levels(k * CHUNK, if whole { (k + 1) * CHUNK } else { n })
+        let top = levels[levels.len() - 1][0]
+        if k == mine { branch = merkle_branch(levels, (height % CHUNK).to_u64()) }
+        // The last chunk's tree can be lower than the others, and grows by pairing with itself.
+        for _i in levels.len()..CHUNK_LEVELS + 1 {
+            if k == mine { branch.push(top) }
+            top = hash_with_itself(top)
+        }
+        tops.push(top)
+    }
+    let levels = merkle_levels(tops)
+    for x in merkle_branch(levels, mine.to_u64()) { branch.push(x) }
+    (branch, levels[levels.len() - 1][0])
+}
+
+fn push_hashes(mut out: std.bytes.Bytes, all: Vec<[u8; 32]>) {
+    out.push_byte('[')
+    for i in 0..all.len() {
+        if i > 0 { out.push_byte(',') }
+        push_quoted_hash(mut out, all[i])
+    }
+    out.push_byte(']')
+}
+
+/// Checks the height that a proof reaches up to.
+fn Index.check_proof(ix: Index, height: u64, last: u64) fails { Fault } {
+    if last < height { fail trouble("cp_height #$last < height #$height") }
+    let best = (ix.height_count() - 1).to_u64()
+    if last > best { fail trouble("cp_height #$last above best block height #$best") }
+}
+
+fn Worker.push_header(mut w: Worker, mut out: std.bytes.Bytes, c: Call) fails { Fault } {
+    let height = c.number(0, "height")?
+    let last = c.number_or(1, "cp_height", 0)?
+    if height >= w.ix.height_count().to_u64() { fail trouble("missing header") }
+    let h = height.to_u32()
+    if last == 0 {
+        push_quoted_hex(mut out, w.ix.header(h))
+        return
+    }
+    w.ix.check_proof(height, last)?
+    let (branch, root) = w.header_proof(h, last.to_u32())
+    out.push_str("{\"branch\":")
+    push_hashes(mut out, branch)
+    out.push_str(",\"header\":")
+    push_quoted_hex(mut out, w.ix.header(h))
+    out.push_str(",\"root\":")
+    push_quoted_hash(mut out, root)
+    out.push_byte('}')
+}
+
+fn Worker.push_headers(mut w: Worker, mut out: std.bytes.Bytes, c: Call) fails { Fault } {
+    let from = c.number(0, "start_height")?
+    let count = min_u64(c.number(1, "count")?, MAX_HEADERS)
+    let last = c.number_or(2, "cp_height", 0)?
+    let have = w.ix.height_count().to_u64()
+    let found: u64 = if from >= have { 0 } else { min_u64(count, have - from) }
+    out.push_byte('{')
+    let root: Option<[u8; 32]> = .None
+    if last > 0 && count > 0 {
+        // Numbers from clients can be too big to add to.
+        let end = from + min_u64(count - 1, ANY - from)
+        w.ix.check_proof(end, last)?
+        let (branch, top) = w.header_proof(end.to_u32(), last.to_u32())
+        root = .Some(top)
+        out.push_str("\"branch\":")
+        push_hashes(mut out, branch)
+        out.push_byte(',')
+    }
+    out.push_str("\"count\":$found,\"hex\":\"")
+    for i in 0..found { push_hex(mut out, w.ix.header((from + i).to_u32())) }
+    out.push_str("\",\"max\":$MAX_HEADERS")
+    if root is .Some(top) {
+        out.push_str(",\"root\":")
+        push_quoted_hash(mut out, top)
+    }
+    out.push_byte('}')
+}
+
+// Transactions and fees
+
+fn Index.push_tx_at(ix: Index, mut out: std.bytes.Bytes, c: Call) fails { Fault } {
+    let height = c.number(0, "height")?
+    let pos = c.number(1, "tx_pos")?
+    let proven = c.flag(2, "not a bool merkle")?
+    if height >= ix.height_count().to_u64() { fail trouble("missing block #$height") }
+    let ids = ix.block_txids(height.to_u32())
+    if pos >= ids.len() { fail trouble("No tx in position #$pos in block #$height") }
+    let id = ids[pos]
+    if !proven {
+        push_quoted_hash(mut out, id)
+        return
+    }
+    out.push_str("{\"merkle\":")
+    push_hashes(mut out, merkle_branch(merkle_levels(ids), pos))
+    out.push_str(",\"tx_hash\":")
+    push_quoted_hash(mut out, id)
+    out.push_byte('}')
+}
+
+/// The fee rate for a confirmation within `blocks` blocks in BTC per 1000 vbytes, or -1 when there
+/// is no estimate.
+fn Live.fee_for(l: Live, blocks: u64, net: Network) -> f64 {
+    // Test chains don't have enough transactions for an estimate.
+    if net == .Regtest { return l.relay_fee / 100000.0 }
+    let best = -1.0
+    for f in l.fees {
+        if f.target.to_u64() <= blocks { best = f.rate / 100000.0 }
+    }
+    best
+}
+
+fn Worker.push_features(w: Worker, mut out: std.bytes.Bytes) {
+    out.push_str("{\"genesis_hash\":")
+    push_quoted_hash(mut out, w.ix.block(0).hash)
+    out.push_str(",\"hash_function\":\"sha256\",\"hosts\":{},\"protocol_max\":\"$PROTOCOL\",\"protocol_min\":\"$PROTOCOL\"")
+    out.push_str(",\"pruning\":null,\"server_version\":\"hematite $VERSION\"}")
+}
+
+// Connections
+
+/// What an Electrum connection has going on.
+pub struct Talk {
+    /// The scripts it subscribed to. Real ones never share a `Short`, so one that asks for two that
+    /// do makes them up, and doesn't get the second.
+    scripts: Option<std.SecureMap<Short, Id>>,
+    /// The newest block it knows of, when it subscribed to those.
+    tip: Option<Id>,
+    /// How much of what arrived has no line break.
+    scanned: u64,
+    /// The requests of the line that is being answered. Answered ones are empty.
+    calls: Vec<Vec<u8>>,
+    at: u64,
+    /// Whether they came as an array, so the answers leave as one.
+    batch: bool,
+    answers: std.bytes.Bytes,
+    /// Messages that have to wait for `answers`, which may have been overtaken by them.
+    later: std.bytes.Bytes,
+}
+
+pub fn Talk.new() -> Talk {
+    Talk { scripts: .None, tip: .None, scanned: 0, calls: [], at: 0, batch: false, answers: std.bytes.Bytes.new(), later: std.bytes.Bytes.new() }
+}
+
+fn Talk.watching(t: Talk) -> u64 { if t.scripts is .Some(s) { s.len() } else { 0 } }
+
+/// Roughly how much memory it takes, its part of `Subs` included.
+pub fn Talk.size(t: Talk) -> u64 { t.watching() * WATCHED_BYTES + t.answers.cap() + t.later.cap() }
+
+/// Whether the client waits for news.
+pub fn Talk.subscribed(t: Talk) -> bool { t.tip is .Some(_) || t.watching() > 0 }
+
+/// Subscribes to a script, and returns its status.
+fn Talk.subscribe(mut t: Talk, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, script: Id) -> Option<Id> fails { Stale, Fault } {
+    let status = match w.subs.known(script) {
+        .Some(s) => s,
+        .None => w.status(live, script)?,
+    }
+    let scripts = std.mem.replace(mut t.scripts, .None) ?? std.SecureMap.with_key(w.subs.key)
+    let short = Short.of(script.raw)
+    let ok = if scripts.get_cloned(short) is .Some(known) {
+        w.subs.told(script, status)
+        known == script
+    } else if scripts.len() < MAX_WATCHED {
+        w.subs.join(script, fd, status)
+        scripts.insert(short, script)
+        true
+    } else {
+        false
+    }
+    t.scripts = .Some(move scripts)
+    if !ok { fail Fault { code: 1, message: "Too many subscriptions" } }
+    status
+}
+
+fn Talk.unsubscribe(mut t: Talk, fd: i32, mut w: Worker, script: Id) -> bool {
+    let .Some(scripts) = std.mem.replace(mut t.scripts, .None) else { return false }
+    let short = Short.of(script.raw)
+    let had = scripts.get_cloned(short) == .Some(script)
+    if had { let _ = scripts.remove(short) }
+    t.scripts = .Some(move scripts)
+    if had { w.subs.leave(script, fd) }
+    had
+}
+
+/// Ends every subscription.
+pub fn Talk.leave_all(mut t: Talk, fd: i32, mut subs: Subs) {
+    let .Some(scripts) = std.mem.replace(mut t.scripts, .None) else { return }
+    for script in scripts.values_view() { subs.leave(script, fd) }
+}
+
+/// Appends the result of a request.
+fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, c: Call) fails { Fault, Stale, Truncated } {
+    let m = c.method
+    if m == "blockchain.scripthash.subscribe" {
+        push_status_text(mut out, t.subscribe(fd, mut w, live, Id { raw: c.hash()? })?)
+    } else if m == "blockchain.scripthash.unsubscribe" {
+        push_flag(mut out, t.unsubscribe(fd, mut w, Id { raw: c.hash()? }))
+    } else if m == "blockchain.scripthash.get_history" {
+        push_history(mut out, script_history(w.ix, live, c.hash()?, w.site.history_limit)?)
+    } else if m == "blockchain.scripthash.get_mempool" {
+        push_history(mut out, loose_history(w.ix, live, c.hash()?, w.site.history_limit)?)
+    } else if m == "blockchain.scripthash.get_balance" {
+        let script = c.hash()?
+        let chain = w.ix.stats(script)
+        let pool = live.with { l =>
+            l.expect(w.ix)?
+            l.pool.stats(Id { raw: script })
+        }
+        out.push_str("{\"confirmed\":${chain.funded_sum - chain.spent_sum},\"unconfirmed\":${pool.funded_sum.to_i64() - pool.spent_sum.to_i64()}}")
+    } else if m == "blockchain.scripthash.listunspent" {
+        let all = try { find_utxos(w.ix, live, c.hash()?, w.site.utxos_limit)? } catch {
+            Refusal { .. } => fail too_long(),
+            _ => ?,
+        }
+        out.push_byte('[')
+        for i in 0..all.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"height\":${all[i].height ?? 0},\"tx_hash\":")
+            push_quoted_hash(mut out, all[i].prev.id)
+            out.push_str(",\"tx_pos\":${all[i].prev.vout},\"value\":${all[i].value}}")
+        }
+        out.push_byte(']')
+    } else if m == "blockchain.transaction.get" {
+        let id = c.hash()?
+        if c.flag(1, "non-bool verbose value")? { fail trouble("verbose transactions are currently unsupported") }
+        let .Some(v) = find_view(w.ix, live, id)? else { fail trouble("missing transaction") }
+        push_quoted_hex(mut out, v.raw)
+    } else if m == "blockchain.transaction.get_merkle" {
+        let id = c.hash()?
+        let height = c.number(1, "height")?
+        let .Some(tx) = w.ix.find_tx(id) else { fail trouble("tx not found or is unconfirmed") }
+        if w.ix.height_of(tx).to_u64() != height { fail wrong_params("invalid confirmation height provided") }
+        w.ix.push_merkle_proof(mut out, tx)
+    } else if m == "blockchain.transaction.id_from_pos" {
+        w.ix.push_tx_at(mut out, c)?
+    } else if m == "blockchain.headers.subscribe" {
+        w.ix.push_tip(mut out)
+        t.tip = .Some(w.ix.tip_id())
+    } else if m == "blockchain.block.header" {
+        w.push_header(mut out, c)?
+    } else if m == "blockchain.block.headers" {
+        w.push_headers(mut out, c)?
+    } else if m == "blockchain.estimatefee" {
+        let blocks = c.number(0, "blocks_count")?
+        push_float(mut out, live.with { l => l.fee_for(blocks, w.site.net) })
+    } else if m == "blockchain.relayfee" {
+        push_float(mut out, live.with { l => l.relay_fee / 100000.0 })
+    } else if m == "mempool.get_fee_histogram" {
+        live.with { l => l.pool.push_bins(mut out) }
+    } else if m == "server.version" {
+        out.push_str("[\"hematite $VERSION\",\"$PROTOCOL\"]")
+    } else if m == "server.banner" {
+        std.json.push_str(mut out, w.site.banner)
+    } else if m == "server.features" {
+        w.push_features(mut out)
+    } else if m == "server.ping" || m == "server.donation_address" {
+        out.push_str("null")
+    } else if m == "server.peers.subscribe" {
+        out.push_str("[]")
+    } else {
+        fail Fault { code: -32601, message: "unknown method $m" }
+    }
+}
+
+/// The newest block as an id.
+pub fn Index.tip_id(ix: Index) -> Id { Id { raw: ix.block(ix.height_count() - 1).hash } }
+
+/// Answers a request that is no errand.
+fn Talk.answer(mut t: Talk, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, c: Call) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } {
+    let tries: u32 = 0
+    while tries < TRIES {
+        tries = tries + 1
+        if !w.refresh(live) {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        let out = std.bytes.Bytes.new()
+        try {
+            t.push_result(mut out, fd, mut w, live, c)?
+            return answer_text(c.id, out.view_of())
+        } catch {
+            Stale {} => continue,
+            Fault { code, message } => return fault_text(c.id, Fault { code: code, message: message }),
+            Truncated { .. } => break,
+        }
+    }
+    fault_text(c.id, trouble("internal error"))
+}
+
+/// Answers a request that bitcoind has a part in.
+pub fn Worker.run_call(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, c: Call) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let what = "sendrawtransaction"
+    try {
+        if c.method == "blockchain.transaction.broadcast" {
+            let txid = w.send_tx(mut r, live, c.text(0, "tx")?)?
+            out.push_str("\"$txid\"")
+        } else {
+            what = "submitpackage"
+            let txs = c.package()?
+            let verbose = c.flag(1, "not a bool verbose")?
+            let full = std.bytes.Bytes.new()
+            w.send_package(mut r, live, txs, .None, .None, mut full)?
+            if verbose { out.push_bytes(full.view_of()) } else { push_package_summary(mut out, full.view_of())? }
+        }
+        answer_text(c.id, out.view_of())
+    } catch {
+        Fault { code, message } => fault_text(c.id, Fault { code: code, message: message }),
+        Refusal { status: _, message } => fault_text(c.id, wrong_params(message)),
+        RpcError.Refused { code, message } => fault_text(c.id, Fault { code: 2, message: "$what RPC error $code: $message" }),
+        RpcError.Down { message } => fault_text(c.id, trouble("Connection error: $message")),
+        std.json.Bad { .. } => fault_text(c.id, trouble("bitcoind's answer has an unexpected form")),
+    }
+}
+
+/// The transactions of a package, in hex.
+fn Call.package(c: Call) -> Vec<str> fails { Fault } {
+    if c.params.len() == 0 { fail wrong_params("missing transactions") }
+    let out: Vec<str> = []
+    try {
+        let all = std.json.Cursor.new(c.params[0])
+        while all.next_elem()? is .Some(one) { out.push(one.as_str()?) }
+    } catch { std.json.Bad { .. } => fail wrong_params("non-array transactions") }
+    out
+}
+
+/// Whether bitcoind accepted the package, and what was wrong with the transactions that it didn't.
+fn push_package_summary(mut out: std.bytes.Bytes, full: [u8]) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(full)
+    let ok = c.field("package_msg")?.as_str()? == "success"
+    let errors = std.bytes.Bytes.new()
+    let all = c.field("tx-results")?
+    while all.next_field()? is .Some(one) {
+        let e = one.value.field("error")?
+        if e.kind()? != .Str { continue }
+        errors.push_str(if errors.len() == 0 { "{\"error\":" } else { ",{\"error\":" })
+        errors.push_bytes(e.raw()?)
+        errors.push_str(",\"txid\":")
+        errors.push_bytes(one.value.field("txid")?.raw()?)
+        errors.push_byte('}')
+    }
+    out.push_byte('{')
+    if errors.len() > 0 {
+        out.push_str("\"errors\":[")
+        out.push_bytes(errors.view_of())
+        out.push_str("],")
+    }
+    out.push_str("\"success\":$ok}")
+}
+
+// News
+
+pub fn tip_news(ix: Index) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.headers.subscribe\",\"params\":[")
+    ix.push_tip(mut out)
+    out.push_str("]}\n")
+    out
+}
+
+pub fn status_news(script: Id, status: Option<Id>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(224)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"blockchain.scripthash.subscribe\",\"params\":[")
+    push_quoted_hash(mut out, script.raw)
+    out.push_byte(',')
+    push_status_text(mut out, status)
+    out.push_str("]}\n")
+    out
+}
+
+// Lines
+
+enum Line {
+    /// Not from an Electrum client.
+    Noise
+    /// Not JSON.
+    Garbled
+    Requests { calls: Vec<Vec<u8>>, batch: bool }
+}
+
+/// Finds the requests in a line.
+fn parse_line(line: [u8]) -> Line {
+    // A client that wants TLS starts like this.
+    if line.len >= 3 && line[0] == 22 && line[1] == 3 && line[2] == 1 { return .Noise }
+    let text = try { std.text.from_utf8_slice(line)? } catch { std.Malformed { .. } => return .Noise }
+    try {
+        let _ = std.json.Doc.parse_bytes_with(std.bytes.of_str(text), std.json.ParseOptions { surrogates: .Replace })?
+        let c = std.json.Cursor.new(line)
+        if c.kind()? != .Array { return .Requests { calls: [line.to_vec()], batch: false } }
+        let calls: Vec<Vec<u8>> = []
+        while c.next_elem()? is .Some(one) {
+            if calls.len() == MAX_BATCH { return .Noise }
+            calls.push(one.raw()?.to_vec())
+        }
+        .Requests { calls: calls, batch: true }
+    } catch { std.json.Bad { .. } => .Garbled }
+}

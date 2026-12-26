@@ -1,0 +1,307 @@
+// The index on disk: writes segments, keeps the manifest, and merges.
+//
+// Files are written under a new number and never change. The manifest, replaced atomically, says
+// which of them count, so a crash at any point leaves the previous index intact.
+namespace hematite
+
+pub linear struct Store {
+    dir: str,
+    next: u32,
+    cat: Catalog,
+    ix: Index,
+    /// The scripts in blocks that came or went since the last `publish`.
+    touched: Touched,
+}
+
+const MANIFEST_MAGIC: str = "hematite index 1"
+
+/// Raw blocks are joined into files of up to this size.
+pub const BLOCK_FILE_BYTES: u64 = 1073741824
+
+/// Joining copies the blocks, so apart from small files it waits until this many go together.
+const JOINED_FILES: u64 = 4
+const SMALL_FILE_BYTES: u64 = 134217728
+
+/// Blocks this close to the tip stay in small segments, so that a reorganization is cheap.
+pub const REORG_BLOCKS: u32 = 100
+const REORG_SEGMENT_BYTES: u64 = 33554432
+
+/// How many segments that a reorganization took out are kept.
+const KEPT_ORPHANS: u64 = 100
+
+pub fn Catalog.clone_of(c: Catalog) -> Catalog {
+    Catalog {
+        version: c.version,
+        segments: c.segments.clone(),
+        files: c.files.clone(),
+        orphans: c.orphans.clone(),
+    }
+}
+
+fn manifest_text(next: u32, cat: Catalog) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$MANIFEST_MAGIC\nnext $next\n")
+    for s in cat.segments { out.push_str("segment ${s.id} ${s.from} ${s.blocks} ${s.bytes}\n") }
+    for s in cat.orphans { out.push_str("orphan ${s.id} ${s.from} ${s.blocks} ${s.bytes}\n") }
+    for id in cat.files { out.push_str("file $id\n") }
+    out.push_str("end\n")
+    out.into_str_lossy()
+}
+
+fn parse_manifest(text: str) -> (u32, Catalog) fails { Corrupt } {
+    let cat = Catalog { version: 1, segments: [], files: [], orphans: [] }
+    let next: u32 = 0
+    let done = false
+    let lines = text.lines()
+    if lines.len() == 0 || lines[0] != MANIFEST_MAGIC { fail Corrupt { what: "manifest is not from this version" } }
+    for i in 1..lines.len() {
+        let words = lines[i].split(" ")
+        let n: Vec<u64> = []
+        for k in 1..words.len() {
+            n.push(try { std.text.parse_u64(words[k])? } catch { _ => fail Corrupt { what: "bad number in manifest" } })
+        }
+        let kind = words[0]
+        if (kind == "segment" || kind == "orphan") && n.len() == 4 {
+            let s = SegmentRef { id: n[0].to_u32(), from: n[1].to_u32(), blocks: n[2].to_u32(), bytes: n[3] }
+            if kind == "segment" { cat.segments.push(s) } else { cat.orphans.push(s) }
+        } else if kind == "file" && n.len() == 1 {
+            cat.files.push(n[0].to_u32())
+        } else if kind == "next" && n.len() == 1 {
+            next = n[0].to_u32()
+        } else if kind == "end" {
+            done = true
+        } else {
+            fail Corrupt { what: "unknown line in manifest" }
+        }
+    }
+    if !done { fail Corrupt { what: "manifest is cut short" } }
+    (next, cat)
+}
+
+/// Opens the index in `dir`, or starts an empty one.
+pub fn open_store(dir: str) -> Store needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "$dir/manifest"
+    let next: u32 = 0
+    let cat = Catalog { version: 1, segments: [], files: [], orphans: [] }
+    if std.sys.Fs.exists(path)? {
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.Malformed { .. } => fail Corrupt { what: "manifest is not text" },
+            _ => ?,
+        }
+        let (n, c) = parse_manifest(text)?
+        next = n
+        cat = c
+    }
+    let ix = Index.new(dir)
+    if !ix.follow(cat) {
+        ix.close()
+        fail Corrupt { what: "a file of the index is missing or broken" }
+    }
+    let st = Store { dir: dir.clone(), next: next, cat: cat, ix: move ix, touched: Touched.new() }
+    st.sweep()
+    st
+}
+
+pub fn Store.close(move st: Store) {
+    let Store { dir: _, next: _, cat: _, ix, touched: _ } = move st
+    ix.close()
+}
+
+/// The number of `name` when it is one of the index's own files: `12.seg` or `12.blk`.
+fn file_number(name: str) -> Option<u32> {
+    if !name.ends_with(".seg") && !name.ends_with(".blk") { return .None }
+    let .Some(n) = parse_number(name[0..name.len() - 4], ANY_U32) else { return .None }
+    .Some(n.to_u32())
+}
+
+/// Deletes the files that the index no longer uses. Threads that still have them mapped keep
+/// reading them.
+pub fn Store.sweep(st: Store) needs { std.sys.Fs } {
+    let used = Map.new()
+    for s in st.cat.segments { used.insert(s.id, true) }
+    for s in st.cat.orphans { used.insert(s.id, true) }
+    for id in st.cat.files { used.insert(id, true) }
+    try {
+        for e in std.sys.Fs.list(st.dir)? {
+            let .Some(id) = file_number(e.name) else { continue }
+            if !used.contains(id) { std.sys.Fs.remove("${st.dir}/${e.name}")? }
+        }
+    } catch {
+        // A file that stays behind is tried again next time.
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn Store.take_id(mut st: Store) -> u32 {
+    let id = st.next
+    st.next = id + 1
+    id
+}
+
+fn write_new(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, data)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+/// Makes `cat` the index: opens its files, then writes the manifest.
+fn Store.commit(mut st: Store, move cat: Catalog) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    cat.version = st.cat.version + 1
+    if !st.ix.follow(cat) { fail Corrupt { what: "a new index file can't be opened" } }
+    std.sys.Fs.write_durable("${st.dir}/manifest", std.bytes.of_str(manifest_text(st.next, cat)), .Ordered)?
+    st.cat = move cat
+}
+
+/// Notes the scripts in the segment number `at`.
+fn Store.touch(mut st: Store, at: u64) {
+    // A log that lost something says that everything changed.
+    if st.touched.base > 0 { return }
+    let last: Option<Short> = .None
+    for i in 0..st.ix.segments[at].layout.rows {
+        let row = st.ix.history_row(at, i)
+        let key = Short { hi: row.hi, lo: row.lo }
+        // The rows of a script are next to each other.
+        if last != .Some(key) { st.touched.add(key) }
+        last = .Some(key)
+    }
+}
+
+/// Indexes `batch`, which must follow the tip.
+pub fn Store.append(mut st: Store, batch: Batch) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    let file = st.take_id()
+    let id = st.take_id()
+    let table = build_segment(st.ix, batch, file)?
+    write_new(block_path(st.dir, file), batch.raw.view_of())?
+    write_new(segment_path(st.dir, id), table.view_of())?
+    let cat = st.cat.clone_of()
+    cat.segments.push(SegmentRef { id: id, from: batch.from, blocks: batch.blocks.len().to_u32(), bytes: table.len() })
+    cat.files.push(file)
+    st.commit(move cat)?
+    st.touch(st.ix.segments.len() - 1)
+}
+
+/// Takes out whole segments until at most `keep` blocks are left. Blocks below `keep` that
+/// go with them have to be indexed again.
+pub fn Store.pop_to(mut st: Store, keep: u32) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let cat = st.cat.clone_of()
+    loop {
+        let n = cat.segments.len()
+        if n == 0 { break }
+        let s = cat.segments[n - 1]
+        if s.from + s.blocks <= keep { break }
+        st.touch(n - 1)
+        cat.segments.truncate(n - 1)
+        cat.orphans.push(s)
+    }
+    while cat.orphans.len() > KEPT_ORPHANS {
+        let old = cat.orphans[0]
+        let rest: Vec<SegmentRef> = []
+        for i in 1..cat.orphans.len() { rest.push(cat.orphans[i]) }
+        cat.orphans = rest
+        for i in 0..st.ix.orphans.len() {
+            if st.ix.orphans[i].id == old.id { drop_files(mut cat, st.ix.orphans[i].files()) }
+        }
+    }
+    st.commit(move cat)?
+}
+
+fn drop_files(mut cat: Catalog, gone: Vec<u32>) {
+    let rest: Vec<u32> = []
+    for id in cat.files {
+        let keep = loop (i: u64 = 0) {
+            if i == gone.len() { break true }
+            if gone[i] == id { break false }
+            continue(i + 1)
+        }
+        if keep { rest.push(id) }
+    }
+    cat.files = rest
+}
+
+/// Which neighbours to merge next: the newest pair where the older one is at most twice the
+/// newer one. `None` when every pair is fine.
+fn merge_choice(all: Vec<SegmentRef>) -> Option<u64> {
+    if all.len() < 2 { return .None }
+    let last = all[all.len() - 1]
+    let tip = last.from + last.blocks
+    let i = all.len() - 1
+    while i > 0 {
+        i = i - 1
+        let a = all[i]
+        let b = all[i + 1]
+        let deep = b.from + b.blocks + REORG_BLOCKS <= tip
+        if a.bytes <= 2 * b.bytes && (deep || a.bytes + b.bytes <= REORG_SEGMENT_BYTES) { return .Some(i) }
+    }
+    .None
+}
+
+/// Merges one pair of segments, if there is one to merge.
+pub fn Store.merge_step(mut st: Store) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let .Some(at) = merge_choice(st.cat.segments) else { return false }
+    st.merge_run(at, at + 2)?
+    true
+}
+
+/// Replaces segments `from..to` with one.
+pub fn Store.merge_run(mut st: Store, from: u64, to: u64) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let files: Vec<u32> = []
+    for i in from..to {
+        for f in st.ix.segments[i].files() { files.push(f) }
+    }
+    let moved: Vec<Moved> = []
+    let gone: Vec<u32> = []
+    let added: Vec<u32> = []
+    let k: u64 = 0
+    while k < files.len() {
+        // The longest run of files that fits into one.
+        let total = st.ix.file_bytes(files[k]).len
+        let end = k + 1
+        while end < files.len() {
+            let more = st.ix.file_bytes(files[end]).len
+            if total + more > BLOCK_FILE_BYTES { break }
+            total = total + more
+            end = end + 1
+        }
+        if end > k + 1 && (end - k >= JOINED_FILES || total <= SMALL_FILE_BYTES) {
+            let id = st.take_id()
+            let fd = std.sys.Fs.open(block_path(st.dir, id), .Truncate)?
+            defer { std.sys.Fs.close_quiet(move fd) }
+            let base: u64 = 0
+            for i in k..end {
+                let data = st.ix.file_bytes(files[i])
+                std.sys.Fs.write_all(fd, data)?
+                moved.push(Moved { from: files[i], to: id, base: base })
+                base = base + data.len
+                gone.push(files[i])
+            }
+            std.sys.Fs.sync(fd, .Ordered)?
+            added.push(id)
+        }
+        k = end
+    }
+    let id = st.take_id()
+    let l = st.write_table(from, to, moved, id)?
+    let cat = st.cat.clone_of()
+    let segments: Vec<SegmentRef> = []
+    for i in 0..cat.segments.len() {
+        if i == from {
+            segments.push(SegmentRef { id: id, from: l.from, blocks: l.blocks, bytes: l.end })
+        } else if i < from || i >= to {
+            segments.push(cat.segments[i])
+        }
+    }
+    cat.segments = segments
+    drop_files(mut cat, gone)
+    for f in added { cat.files.push(f) }
+    st.commit(move cat)?
+}
+
+fn Store.write_table(st: Store, from: u64, to: u64, moved: Vec<Moved>, id: u32) -> Layout needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(segment_path(st.dir, id), .Truncate)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let l = write_merged(st.ix.segments[from..to], moved, fd)?
+    std.sys.Fs.sync(fd, .Ordered)?
+    l
+}

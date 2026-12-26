@@ -1,0 +1,47 @@
+namespace hematite
+
+/// How many files and connections the process may have open.
+@repr(C)
+@derive(Copy)
+struct FileLimit {
+    now: u64,
+    /// `now` can be raised up to here.
+    most: u64,
+}
+
+extern service Limits {
+    fn getrlimit(what: i32, mut limit: FileLimit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(what: i32, limit: FileLimit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+/// Raises the limit on open files as far as is useful, and gives the limit that holds then.
+/// Many systems start programs with one of 256 or 1024.
+fn raise_open_files() -> u64 needs { Limits } {
+    // RLIMIT_NOFILE
+    let what: i32 = if std.os.macos() { 8 } else { 7 }
+    let limit = FileLimit { now: 0, most: 0 }
+    try { Limits.getrlimit(what, mut limit)? } catch { std.os.Errno { .. } => return 256 }
+    // macOS refuses more than 10240 in some cases, whatever `most` says.
+    for want in [65536u64, 10240] {
+        let next = if want < limit.most { want } else { limit.most }
+        if next <= limit.now { break }
+        let raised = try {
+            Limits.setrlimit(what, FileLimit { now: next, most: limit.most })?
+            true
+        } catch { std.os.Errno { .. } => false }
+        if raised { return next }
+    }
+    limit.now
+}
+
+/// How many connections each of `threads` REST and `threads` Electrum server threads may have when
+/// `limit` files can be open. The thread for the metrics gets as many as one for REST. The rest is
+/// for the index files, which every thread opens, and for bitcoind: without them the index can't
+/// follow the chain.
+fn conns_per_thread(limit: u64, threads: u64) -> (u64, u64) {
+    let rest: u64 = if limit >= 4096 { 1024 } else { limit / 2 }
+    let left = limit - rest
+    let most = min_u64(left / (2 * threads + 1), MAX_CONNS)
+    let talks = min_u64((left - most * (threads + 1)) / threads, MAX_TALKS)
+    (if most == 0 { 1 } else { most }, if talks == 0 { 1 } else { talks })
+}

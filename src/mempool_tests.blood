@@ -1,0 +1,66 @@
+namespace hematite
+
+/// A transaction that spends `coins`, each worth 10, as the mempool holds it.
+priv fn pool_tx(coins: Vec<Coin>, byte: u8) -> MemTx {
+    let raw = make_tx(coins, [(9, byte)])
+    let prevouts: Vec<Prevout> = []
+    for _ in coins { prevouts.push(Prevout { value: 10, script: [0x61u8; 5].to_vec() }) }
+    MemTx { id: Id { raw: sha256d(raw) }, raw: raw, prevouts: prevouts, fee: 1, weight: 400 }
+}
+
+/// How many history rows the script that repeats `byte` has.
+priv fn row_count(m: Mempool, byte: u8) -> u64 {
+    if m.history.get_view(Id { raw: script_hash_of(byte) }) is .Some(rows) { rows.len() } else { 0 }
+}
+
+test "a replacement takes the replaced one and its children out" {
+    provide { std.sys.Random.Live } {
+        let m = Mempool.new()?
+        let coin = Coin { id: [9; 32], vout: 0 }
+        let old = pool_tx([coin], 0x62)
+        let old_id = old.id
+        let child = pool_tx([Coin { id: old_id.raw, vout: 0 }], 0x63)
+        let child_id = child.id
+        let new = pool_tx([coin], 0x64)
+        let new_id = new.id
+        m.add(move old, 0)
+        m.add(move child, 1)
+        assert m.txs.len() == 2 && row_count(m, 0x61) == 2
+        m.add(move new, 2)
+        assert m.txs.len() == 1 && m.txs.contains(new_id)
+        assert !m.txs.contains(child_id)
+        assert row_count(m, 0x61) == 1 && row_count(m, 0x62) == 0 && row_count(m, 0x63) == 0 && row_count(m, 0x64) == 1
+        let .Some(s) = m.spenders.get_cloned(OutPoint { id: coin.id, vout: 0 }) else { assert false; return }
+        assert s.id == new_id
+        assert m.spenders.len() == 1
+    }
+}
+
+test "an older look at the mempool doesn't undo a replacement" {
+    provide { std.sys.Random.Live } {
+        let m = Mempool.new()?
+        let coin = Coin { id: [9; 32], vout: 0 }
+        let new = pool_tx([coin], 0x64)
+        let new_id = new.id
+        // The look began when nothing was there, and found `old`.
+        m.add(move new, ANY_SEQ)
+        m.add(pool_tx([coin], 0x62), 0)
+        assert m.txs.len() == 1 && m.txs.contains(new_id)
+        assert row_count(m, 0x62) == 0
+    }
+}
+
+test "a mined transaction leaves its children" {
+    provide { std.sys.Random.Live } {
+        let m = Mempool.new()?
+        let parent = pool_tx([Coin { id: [9; 32], vout: 0 }], 0x62)
+        let id = parent.id
+        let child = pool_tx([Coin { id: id.raw, vout: 0 }], 0x63)
+        let child_id = child.id
+        m.add(move parent, 0)
+        m.add(move child, 1)
+        m.drop(id)
+        assert m.txs.len() == 1 && m.txs.contains(child_id)
+        assert m.output(OutPoint { id: child_id.raw, vout: 0 }) is .Some(_)
+    }
+}

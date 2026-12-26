@@ -1,0 +1,207 @@
+// Transactions and block headers, parsed as spans into the raw bytes.
+namespace hematite
+
+@derive(Copy)
+pub struct TxIn {
+    /// Offset of the 36-byte outpoint.
+    prev_at: u64,
+    script: std.bytes.Span,
+    sequence: u32,
+    /// The witness stack with its item count; empty when the transaction has none.
+    witness: std.bytes.Span,
+}
+
+@derive(Copy)
+pub struct TxOut { value: u64, script: std.bytes.Span }
+
+/// One transaction. Every span points into the bytes it was parsed from.
+pub struct Tx {
+    /// The whole serialization, witness included.
+    whole: std.bytes.Span,
+    /// Inputs and outputs with their counts: what the txid hashes between version and locktime.
+    body: std.bytes.Span,
+    version: u32,
+    locktime: u32,
+    segwit: bool,
+    inputs: Vec<TxIn>,
+    outputs: Vec<TxOut>,
+}
+
+/// Parses the transaction at `at` and moves `at` past it.
+pub fn take_tx(raw: [u8], mut at: u64) -> Tx fails { Truncated } {
+    let start = at
+    let version = take_u32(raw, mut at)?
+    let segwit = at + 2 <= raw.len && raw[at] == 0 && raw[at + 1] == 1
+    if segwit { at = at + 2 }
+    let body_from = at
+    let n_in = take_size(raw, mut at)?
+    // 41 bytes is the smallest input: a bogus count can't reserve more than the bytes allow.
+    if n_in > raw.len / 41 + 1 { fail Truncated { at: at } }
+    let inputs: Vec<TxIn> = Vec.with_capacity(n_in)
+    for _ in 0..n_in {
+        let prev = take_span(raw, mut at, 36)?
+        let len = take_size(raw, mut at)?
+        let script = take_span(raw, mut at, len)?
+        let sequence = take_u32(raw, mut at)?
+        inputs.push(TxIn {
+            prev_at: prev.off.to_u64(),
+            script: script,
+            sequence: sequence,
+            witness: std.bytes.Span { off: 0, len: 0 },
+        })
+    }
+    let n_out = take_size(raw, mut at)?
+    if n_out > raw.len / 9 + 1 { fail Truncated { at: at } }
+    let outputs: Vec<TxOut> = Vec.with_capacity(n_out)
+    for _ in 0..n_out {
+        let value = take_u64(raw, mut at)?
+        let len = take_size(raw, mut at)?
+        let script = take_span(raw, mut at, len)?
+        outputs.push(TxOut { value: value, script: script })
+    }
+    let body = std.bytes.Span { off: body_from.to_u32(), len: (at - body_from).to_u32() }
+    if segwit {
+        for i in 0..n_in {
+            let from = at
+            let items = take_size(raw, mut at)?
+            for _ in 0..items {
+                let len = take_size(raw, mut at)?
+                let _ = take_span(raw, mut at, len)?
+            }
+            inputs[i].witness = std.bytes.Span { off: from.to_u32(), len: (at - from).to_u32() }
+        }
+    }
+    let locktime = take_u32(raw, mut at)?
+    Tx {
+        whole: std.bytes.Span { off: start.to_u32(), len: (at - start).to_u32() },
+        body: body,
+        version: version,
+        locktime: locktime,
+        segwit: segwit,
+        inputs: inputs,
+        outputs: outputs,
+    }
+}
+
+pub fn Tx.size(tx: Tx) -> u64 { tx.whole.len.to_u64() }
+
+pub fn Tx.weight(tx: Tx) -> u64 {
+    let base = tx.body.len.to_u64() + 8
+    base * 3 + tx.size()
+}
+
+pub fn Tx.txid(tx: Tx, raw: [u8]) -> [u8; 32] {
+    let from = tx.whole.off.to_u64()
+    let to = from + tx.whole.len.to_u64()
+    if !tx.segwit { return sha256d(raw[from..to]) }
+    let h = std.crypto.Sha256.new()
+    h.update(raw[from..from + 4])
+    h.update(cut(raw, tx.body))
+    h.update(raw[to - 4..to])
+    let once = h.finish()
+    std.crypto.sha256(once)
+}
+
+/// The 32-byte id of the transaction this input spends.
+pub fn TxIn.prev_txid(i: TxIn, raw: [u8]) -> [u8; 32] {
+    let id: [u8; 32] = [0; 32]
+    for k in 0..32 { id[k] = raw[i.prev_at + k] }
+    id
+}
+
+pub fn TxIn.prev_vout(i: TxIn, raw: [u8]) -> u32 { std.bytes.load_u32_le(raw, i.prev_at + 32) }
+
+/// Whether this input creates coins: its outpoint is null.
+pub fn TxIn.is_null(i: TxIn, raw: [u8]) -> bool {
+    if i.prev_vout(raw) != 0xffffffff { return false }
+    for k in 0..32 {
+        if raw[i.prev_at + k] != 0 { return false }
+    }
+    true
+}
+
+/// The witness items of one input, as spans.
+pub fn witness_items(raw: [u8], witness: std.bytes.Span) -> Vec<std.bytes.Span> {
+    let out: Vec<std.bytes.Span> = []
+    if witness.len == 0 { return out }
+    let at = witness.off.to_u64()
+    try {
+        let n = take_size(raw, mut at)?
+        for _ in 0..n {
+            let len = take_size(raw, mut at)?
+            out.push(take_span(raw, mut at, len)?)
+        }
+    } catch {
+        // `take_tx` already walked these bytes.
+        Truncated { .. } => (),
+    }
+    out
+}
+
+pub const HEADER_LEN: u64 = 80
+
+/// The fields of an 80-byte block header.
+@derive(Copy)
+pub struct Header { version: u32, prev: [u8; 32], merkle_root: [u8; 32], time: u32, bits: u32, nonce: u32 }
+
+pub fn read_header(raw: [u8]) -> Header fails { Truncated } {
+    if raw.len < HEADER_LEN { fail Truncated { at: raw.len } }
+    let prev: [u8; 32] = [0; 32]
+    let root: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        prev[i] = raw[4 + i]
+        root[i] = raw[36 + i]
+    }
+    Header {
+        version: std.bytes.load_u32_le(raw, 0),
+        prev: prev,
+        merkle_root: root,
+        time: std.bytes.load_u32_le(raw, 68),
+        bits: std.bytes.load_u32_le(raw, 72),
+        nonce: std.bytes.load_u32_le(raw, 76),
+    }
+}
+
+/// Work relative to the easiest mainnet target. Scaling by 256 is exact, so this equals
+/// dividing the two targets as floats.
+pub fn difficulty(bits: u32) -> f64 {
+    let shift = (bits >> 24) & 0xff
+    let diff = 65535.0 / (bits & 0x00ffffff).to_f64()
+    loop {
+        if shift < 29 {
+            diff = diff * 256.0
+            shift = shift + 1
+        } else if shift > 29 {
+            diff = diff / 256.0
+            shift = shift - 1
+        } else {
+            break
+        }
+    }
+    diff
+}
+
+/// Output `vout` of the serialized transaction `raw`, found without parsing the rest.
+pub fn output_at(raw: [u8], vout: u32) -> Option<TxOut> {
+    let at: u64 = 4
+    try {
+        if raw.len > 6 && raw[4] == 0 && raw[5] == 1 { at = 6 }
+        let n_in = take_size(raw, mut at)?
+        for _ in 0..n_in {
+            let _ = take_span(raw, mut at, 36)?
+            let len = take_size(raw, mut at)?
+            let _ = take_span(raw, mut at, len)?
+            let _ = take_span(raw, mut at, 4)?
+        }
+        let n_out = take_size(raw, mut at)?
+        if vout.to_u64() >= n_out { return .None }
+        for _ in 0..vout {
+            let _ = take_span(raw, mut at, 8)?
+            let len = take_size(raw, mut at)?
+            let _ = take_span(raw, mut at, len)?
+        }
+        let value = take_u64(raw, mut at)?
+        let len = take_size(raw, mut at)?
+        .Some(TxOut { value: value, script: take_span(raw, mut at, len)? })
+    } catch { Truncated { .. } => .None }
+}

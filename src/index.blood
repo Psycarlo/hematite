@@ -1,0 +1,401 @@
+// The open index: the mapped files of every segment, and the lookups over them.
+//
+// Mapped files can't be shared between threads, so each thread opens its own `Index` and
+// follows the shared `Catalog`. The page cache is shared, so extra mappings cost no memory.
+namespace hematite
+
+/// A segment by name, and what the merge policy needs to know about it.
+@derive(Copy, Eq)
+pub struct SegmentRef { id: u32, from: u32, blocks: u32, bytes: u64 }
+
+/// Which files make up the index now.
+pub struct Catalog {
+    /// Goes up by one with every change.
+    version: u64,
+    /// Segments by height, without gaps.
+    segments: Vec<SegmentRef>,
+    /// Block files in use, ascending.
+    files: Vec<u32>,
+    /// Segments that a reorganization took out: their transactions can still be asked for.
+    orphans: Vec<SegmentRef>,
+}
+
+pub linear struct Segment { id: u32, layout: Layout, table: std.ReadMap }
+
+pub linear struct BlockFile { id: u32, map: std.ReadMap }
+
+pub linear struct Index {
+    dir: str,
+    version: u64,
+    segments: Vec<Segment>,
+    files: Vec<BlockFile>,
+    orphans: Vec<Segment>,
+}
+
+pub fn segment_path(dir: str, id: u32) -> str { "$dir/$id.seg" }
+
+pub fn block_path(dir: str, id: u32) -> str { "$dir/$id.blk" }
+
+pub fn Index.new(dir: str) -> Index {
+    Index { dir: dir.clone(), version: 0, segments: [], files: [], orphans: [] }
+}
+
+fn close_map(move m: std.ReadMap) {
+    // Unmapping a valid mapping can't fail in a way that a caller could act on.
+    try { std.ReadMap.close(move m)? } catch { std.os.Errno { .. } => () }
+}
+
+fn close_segment(move s: Segment) {
+    let Segment { id: _, layout: _, table } = move s
+    close_map(move table)
+}
+
+fn close_file(move f: BlockFile) {
+    let BlockFile { id: _, map } = move f
+    close_map(move map)
+}
+
+fn close_segments(move all: Vec<Segment>) {
+    for s in move all { close_segment(move s) }
+}
+
+fn close_files(move all: Vec<BlockFile>) {
+    for f in move all { close_file(move f) }
+}
+
+pub fn Index.close(move ix: Index) {
+    let Index { dir: _, version: _, segments, files, orphans } = move ix
+    close_segments(move segments)
+    close_segments(move orphans)
+    close_files(move files)
+}
+
+fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.mmap_ro_fd(fd)?
+}
+
+/// Opens one segment; `None` when its file is missing or broken.
+fn open_segment(dir: str, id: u32) -> Option<Segment> needs { std.sys.Fs } {
+    let table = try { map_file(segment_path(dir, id))? } catch { std.sys.IoError { .. } => return .None }
+    let layout = try { read_layout(table.view_of())? } catch {
+        Corrupt { .. } => {
+            close_map(move table)
+            return .None
+        },
+    }
+    .Some(Segment { id: id, layout: layout, table: move table })
+}
+
+fn open_block_file(dir: str, id: u32) -> Option<BlockFile> needs { std.sys.Fs } {
+    let map = try { map_file(block_path(dir, id))? } catch { std.sys.IoError { .. } => return .None }
+    .Some(BlockFile { id: id, map: move map })
+}
+
+fn has_segment(all: Vec<Segment>, id: u32) -> bool {
+    for i in 0..all.len() {
+        if all[i].id == id { return true }
+    }
+    false
+}
+
+/// Takes the segment `id` out of `all`, which holds it.
+fn take_segment(mut all: Vec<Segment>, id: u32) -> Option<Segment> {
+    for i in 0..all.len() {
+        if all[i].id == id { return try { .Some(all.swap_remove(i)?) } catch { std.NotFound {} => .None } }
+    }
+    .None
+}
+
+fn take_file(mut all: Vec<BlockFile>, id: u32) -> Option<BlockFile> {
+    for i in 0..all.len() {
+        if all[i].id == id { return try { .Some(all.swap_remove(i)?) } catch { std.NotFound {} => .None } }
+    }
+    .None
+}
+
+/// Opens and closes files until the index matches `cat`. False, with nothing changed, when a
+/// file can't be opened.
+pub fn Index.follow(mut ix: Index, cat: Catalog) -> bool needs { std.sys.Fs } {
+    // Everything new opens first, so a failure leaves the index as it was.
+    let segments: Vec<Segment> = []
+    let files: Vec<BlockFile> = []
+    let ok = loop (i: u64 = 0) {
+        if i == cat.segments.len() + cat.orphans.len() { break true }
+        let want = if i < cat.segments.len() { cat.segments[i] } else { cat.orphans[i - cat.segments.len()] }
+        if !has_segment(ix.segments, want.id) && !has_segment(ix.orphans, want.id) {
+            let .Some(s) = open_segment(ix.dir, want.id) else { break false }
+            segments.push(move s)
+        }
+        continue(i + 1)
+    }
+    if ok {
+        for id in cat.files {
+            if ix.file_at(id) is .Some(_) { continue }
+            let .Some(f) = open_block_file(ix.dir, id) else {
+                ok = false
+                break
+            }
+            files.push(move f)
+        }
+    }
+    if !ok {
+        close_segments(move segments)
+        close_files(move files)
+        return false
+    }
+    let old_segments = std.mem.replace(mut ix.segments, [])
+    let old_orphans = std.mem.replace(mut ix.orphans, [])
+    let old_files = std.mem.replace(mut ix.files, [])
+    for s in move old_segments { segments.push(move s) }
+    for s in move old_orphans { segments.push(move s) }
+    for f in move old_files { files.push(move f) }
+    for want in cat.segments {
+        if take_segment(mut segments, want.id) is .Some(s) { ix.segments.push(move s) }
+    }
+    for want in cat.orphans {
+        if take_segment(mut segments, want.id) is .Some(s) { ix.orphans.push(move s) }
+    }
+    for id in cat.files {
+        if take_file(mut files, id) is .Some(f) { ix.files.push(move f) }
+    }
+    close_segments(move segments)
+    close_files(move files)
+    ix.version = cat.version
+    true
+}
+
+/// The position of block file `id`.
+fn Index.file_at(ix: Index, id: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = ix.files.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ix.files[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < ix.files.len() && ix.files[lo].id == id { .Some(lo) } else { .None }
+}
+
+/// How many blocks are indexed: the tip's height plus one.
+pub fn Index.height_count(ix: Index) -> u32 {
+    let n = ix.segments.len()
+    if n == 0 { return 0 }
+    let l = ix.segments[n - 1].layout
+    l.from + l.blocks
+}
+
+/// How many transactions are indexed.
+pub fn Index.tx_count(ix: Index) -> u32 {
+    let n = ix.segments.len()
+    if n == 0 { return 0 }
+    let l = ix.segments[n - 1].layout
+    l.first_tx + l.txs
+}
+
+fn segment_of_height(segments: Vec<Segment>, height: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = segments.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if segments[mid].layout.from <= height { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn segment_of_tx(segments: Vec<Segment>, tx: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = segments.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if segments[mid].layout.first_tx <= tx { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn Segment.block_at(s: Segment, height: u32) -> u64 {
+    s.layout.blocks_at + (height - s.layout.from).to_u64() * BLOCK_ROW
+}
+
+/// The row of the block at `height`, which must be indexed.
+pub fn Index.block(ix: Index, height: u32) -> BlockRow {
+    let s = segment_of_height(ix.segments, height)
+    load_block_row(ix.segments[s].table.view_of(), ix.segments[s].block_at(height))
+}
+
+/// The 80 header bytes of the block at `height`, which must be indexed.
+pub fn Index.header(ix: Index, height: u32) -> [u8] {
+    let s = segment_of_height(ix.segments, height)
+    let at = ix.segments[s].block_at(height) + 32
+    ix.segments[s].table.view_of()[at..at + HEADER_LEN]
+}
+
+/// The whole raw block at `height`, which must be indexed.
+pub fn Index.raw_block(ix: Index, height: u32) -> [u8] {
+    let b = ix.block(height)
+    ix.file_bytes(b.file)[b.at..b.at + b.size.to_u64()]
+}
+
+fn Index.file_bytes(ix: Index, id: u32) -> [u8] {
+    let at = ix.file_at(id) ?? 0
+    ix.files[at].map.view_of()
+}
+
+fn Segment.find_block(s: Segment, hash: [u8; 32]) -> Option<u32> {
+    let raw = s.table.view_of()
+    let key = hash_key(hash)
+    let i = lower_bound(raw, s.layout.block_index_at, s.layout.blocks.to_u64(), KEY_ROW, key)
+    while i < s.layout.blocks.to_u64() {
+        let at = s.layout.block_index_at + i * KEY_ROW
+        if std.bytes.load_u64_le(raw, at) != key { return .None }
+        let height = std.bytes.load_u32_le(raw, at + 8)
+        let row = s.block_at(height)
+        if std.bytes.eq(raw[row..row + 32], hash) { return .Some(height) }
+        i = i + 1
+    }
+    .None
+}
+
+/// The height of the block `hash`, when it is in the best chain.
+pub fn Index.find_block(ix: Index, hash: [u8; 32]) -> Option<u32> {
+    let i = ix.segments.len()
+    while i > 0 {
+        i = i - 1
+        if ix.segments[i].find_block(hash) is .Some(h) { return .Some(h) }
+    }
+    .None
+}
+
+/// The number of the transaction `id` in this segment; the later one when two share the id.
+fn Segment.find_tx(s: Segment, id: [u8; 32]) -> Option<u32> {
+    let raw = s.table.view_of()
+    let key = hash_key(id)
+    let i = lower_bound(raw, s.layout.tx_index_at, s.layout.txs.to_u64(), KEY_ROW, key)
+    let found: Option<u32> = .None
+    while i < s.layout.txs.to_u64() {
+        let at = s.layout.tx_index_at + i * KEY_ROW
+        if std.bytes.load_u64_le(raw, at) != key { break }
+        let tx = std.bytes.load_u32_le(raw, at + 8)
+        let row = s.layout.txids_at + (tx - s.layout.first_tx).to_u64() * TXID_ROW
+        if std.bytes.eq(raw[row..row + 32], id) { found = .Some(tx) }
+        i = i + 1
+    }
+    found
+}
+
+pub fn Index.find_tx(ix: Index, id: [u8; 32]) -> Option<u32> {
+    let i = ix.segments.len()
+    while i > 0 {
+        i = i - 1
+        if ix.segments[i].find_tx(id) is .Some(tx) { return .Some(tx) }
+    }
+    .None
+}
+
+/// The height of the block holding transaction number `tx`.
+fn Segment.height_of(s: Segment, tx: u32) -> u32 {
+    let raw = s.table.view_of()
+    let lo: u32 = 0
+    let hi = s.layout.blocks
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        let first = std.bytes.load_u32_le(raw, s.layout.blocks_at + mid.to_u64() * BLOCK_ROW + 112)
+        if first <= tx { lo = mid } else { hi = mid }
+    }
+    s.layout.from + lo
+}
+
+pub fn Index.height_of(ix: Index, tx: u32) -> u32 {
+    ix.segments[segment_of_tx(ix.segments, tx)].height_of(tx)
+}
+
+pub fn Index.txid(ix: Index, tx: u32) -> [u8; 32] {
+    let s = segment_of_tx(ix.segments, tx)
+    let l = ix.segments[s].layout
+    load32(ix.segments[s].table.view_of(), l.txids_at + (tx - l.first_tx).to_u64() * TXID_ROW)
+}
+
+/// Where transaction `tx` of segment `s` is: its block file, and the bytes in it.
+fn Segment.place(s: Segment, tx: u32) -> (u32, u64, u64) {
+    let raw = s.table.view_of()
+    let l = s.layout
+    let b = load_block_row(raw, s.block_at(s.height_of(tx)))
+    let at = l.offsets_at + (tx - l.first_tx).to_u64() * OFFSET_ROW
+    let from = std.bytes.load_u32_le(raw, at).to_u64()
+    let to = if tx + 1 < b.first_tx + b.txs { std.bytes.load_u32_le(raw, at + OFFSET_ROW).to_u64() } else { b.size.to_u64() }
+    (b.file, b.at + from, b.at + to)
+}
+
+/// The raw bytes of transaction number `tx`.
+pub fn Index.raw_tx(ix: Index, tx: u32) -> [u8] {
+    let (file, from, to) = ix.segments[segment_of_tx(ix.segments, tx)].place(tx)
+    ix.file_bytes(file)[from..to]
+}
+
+/// The raw bytes of a transaction that a reorganization took out of the chain.
+pub fn Index.orphaned_tx(ix: Index, id: [u8; 32]) -> Option<[u8]> {
+    for i in 0..ix.orphans.len() {
+        if ix.orphans[i].find_tx(id) is .Some(tx) {
+            let (file, from, to) = ix.orphans[i].place(tx)
+            return .Some(ix.file_bytes(file)[from..to])
+        }
+    }
+    .None
+}
+
+/// The txids of a block that a reorganization took out of the chain.
+pub fn Index.orphaned_txids(ix: Index, hash: [u8; 32]) -> Option<Vec<[u8; 32]>> {
+    for i in 0..ix.orphans.len() {
+        let .Some(h) = ix.orphans[i].find_block(hash) else { continue }
+        let raw = ix.orphans[i].table.view_of()
+        let l = ix.orphans[i].layout
+        let b = load_block_row(raw, ix.orphans[i].block_at(h))
+        let ids: Vec<[u8; 32]> = []
+        for tx in b.first_tx..b.first_tx + b.txs {
+            ids.push(load32(raw, l.txids_at + (tx - l.first_tx).to_u64() * TXID_ROW))
+        }
+        return .Some(ids)
+    }
+    .None
+}
+
+/// The input that spends output `vout` of transaction `tx`: its transaction and its number.
+pub fn Index.spender(ix: Index, tx: u32, vout: u32) -> Option<(u32, u32)> {
+    let key = spend_key(tx, vout)
+    let i = segment_of_tx(ix.segments, tx)
+    while i < ix.segments.len() {
+        let raw = ix.segments[i].table.view_of()
+        let l = ix.segments[i].layout
+        let row = lower_bound(raw, l.spends_at, l.spends, SPEND_ROW, key)
+        let at = l.spends_at + row * SPEND_ROW
+        if row < l.spends && std.bytes.load_u64_le(raw, at) == key {
+            return .Some((std.bytes.load_u32_le(raw, at + 8), std.bytes.load_u32_le(raw, at + 12)))
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// The script history rows of one segment: row numbers `from..to` of segment `segment`.
+@derive(Copy)
+pub struct HistoryRange { segment: u64, from: u64, to: u64 }
+
+/// Every history row of the script hash, oldest segment first.
+pub fn Index.history(ix: Index, script_hash: [u8; 32]) -> Vec<HistoryRange> {
+    let hi = std.bytes.load_u64_be(script_hash, 0)
+    let lo = std.bytes.load_u64_be(script_hash, 8)
+    let out: Vec<HistoryRange> = []
+    for i in 0..ix.segments.len() {
+        let raw = ix.segments[i].table.view_of()
+        let l = ix.segments[i].layout
+        let from = history_bound(raw, l, hi, lo, 0)
+        let to = history_bound(raw, l, hi, lo, 0xffffffff)
+        if to > from { out.push(HistoryRange { segment: i, from: from, to: to }) }
+    }
+    out
+}
+
+pub fn Index.history_row(ix: Index, segment: u64, row: u64) -> HistoryRow {
+    let l = ix.segments[segment].layout
+    load_history_row(ix.segments[segment].table.view_of(), l.rows_at + row * HISTORY_ROW)
+}

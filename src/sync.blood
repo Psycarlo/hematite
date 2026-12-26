@@ -1,0 +1,363 @@
+// Keeps the index and the mempool in step with bitcoind.
+namespace hematite
+
+/// What the sync loop and the request handlers share, behind one lock.
+pub struct Live {
+    cat: Catalog,
+    pool: Mempool,
+    fees: Vec<FeeEstimate>,
+    /// When `fees` was fetched, in nanoseconds; 0 for never.
+    fees_at: u64,
+    /// The lowest fee rate that bitcoind relays, in sat/vB.
+    relay_fee: f64,
+}
+
+/// The fee rate in sat/vB that gets a transaction confirmed within `target` blocks.
+@derive(Copy)
+pub struct FeeEstimate { target: u32, rate: f64 }
+
+/// Raw blocks that go into one segment while the chain is long behind, and near the tip.
+const DEEP_BATCH_BYTES: u64 = 134217728
+const TIP_BATCH_BYTES: u64 = 16777216
+
+/// How much one request for blocks should bring, and the most blocks it asks for.
+const FETCH_BYTES: u64 = 4194304
+const FETCH_BLOCKS: u32 = 500
+
+/// How many transactions one request to bitcoind asks for.
+const FETCH_TXS: u64 = 250
+
+/// bitcoind's error for a height that its chain doesn't reach.
+const OUT_OF_RANGE: i64 = -8
+
+pub fn Live.new(cat: Catalog) -> Live needs { std.sys.Random } fails { std.sys.IoError } {
+    Live { cat: cat.clone_of(), pool: Mempool.new()?, fees: [], fees_at: 0, relay_fee: 1.0 }
+}
+
+fn bad_answer() -> RpcError { RpcError.Down { message: "bitcoind's answer has an unexpected form" } }
+
+/// The hash in a result that should be one.
+fn rpc_hash(result: std.json.Cursor) -> [u8; 32] fails { RpcError } {
+    unhex32(rpc_text(result)?, true) ?? fail bad_answer()
+}
+
+fn Rpc.hash_at(mut r: Rpc, height: u32) -> [u8; 32] needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { RpcError } {
+    let body = r.call("getblockhash", "[$height]")?
+    rpc_hash(rpc_result(std.json.Cursor.new(body.view_of()))?)?
+}
+
+/// The height of bitcoind's best block.
+pub fn Rpc.block_count(mut r: Rpc) -> u32 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { RpcError } {
+    let body = r.call("getblockcount", "[]")?
+    let n = try { rpc_result(std.json.Cursor.new(body.view_of()))?.as_u64()? } catch {
+        std.json.Bad { .. } => fail bad_answer(),
+        _ => ?,
+    }
+    n.to_u32()
+}
+
+/// Appends the bytes that `text` spells to `out`.
+fn push_unhex(mut out: std.bytes.Bytes, text: [u8]) -> bool {
+    if text.len % 2 != 0 { return false }
+    out.reserve(text.len / 2)
+    for i in 0..text.len / 2 {
+        let .Some(hi) = nibble(text[2 * i]) else { return false }
+        let .Some(lo) = nibble(text[2 * i + 1]) else { return false }
+        out.push_byte(hi * 16 + lo)
+    }
+    true
+}
+
+/// Fetches the raw blocks at `from..to` into `batch`. False when the chain changed meanwhile and
+/// a block doesn't follow the one before it; `prev` is the hash of the last one that did.
+fn fetch_blocks(mut r: Rpc, mut batch: Batch, mut prev: [u8; 32], from: u32, to: u32) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { RpcError } {
+    let ask: Vec<str> = []
+    for h in from..to { ask.push("[$h]") }
+    let hashes = r.batch("getblockhash", ask)?
+    ask.clear()
+    try {
+        let all = std.json.Cursor.new(hashes.view_of())
+        while all.next_elem()? is .Some(one) {
+            let hash = rpc_hash(rpc_result(one)?)?
+            ask.push("[\"${hash_text(hash)}\",0]")
+        }
+        let bodies = r.batch("getblock", ask)?
+        let blocks = std.json.Cursor.new(bodies.view_of())
+        let block = std.bytes.Bytes.new()
+        while blocks.next_elem()? is .Some(one) {
+            block.clear()
+            if !push_unhex(mut block, rpc_text(rpc_result(one)?)?) || block.len() < HEADER_LEN { fail bad_answer() }
+            let raw = block.view_of()
+            if !std.bytes.eq(raw[4..36], prev) { return false }
+            prev = sha256d(raw[0..HEADER_LEN])
+            batch.push(raw)
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_answer(),
+        // The chain got shorter.
+        RpcError.Refused { code: OUT_OF_RANGE, message: _ } => return false,
+        _ => ?,
+    }
+    true
+}
+
+/// Makes the store's catalog the one that requests are answered from, and takes the transactions
+/// from number `from_tx` on out of the mempool.
+fn publish(mut st: Store, live: std.sync.Mutex<Live>, from_tx: u32) needs { std.sys.Fs } {
+    live.with { l =>
+        l.cat = st.cat.clone_of()
+        if (st.ix.tx_count() - from_tx).to_u64() <= l.pool.txs.len() {
+            for tx in from_tx..st.ix.tx_count() { l.pool.drop(Id { raw: st.ix.txid(tx) }) }
+        } else {
+            let mined: Vec<Id> = []
+            for id in l.pool.txs.keys_view() {
+                if st.ix.find_tx(id.raw) is .Some(tx) {
+                    if tx >= from_tx { mined.push(id) }
+                }
+            }
+            for id in mined { l.pool.drop(id) }
+        }
+        l.pool.touched.join(st.touched)
+    }
+    st.touched = Touched.new()
+    st.sweep()
+}
+
+/// How many of the index's blocks are in bitcoind's best chain, which has `count` blocks.
+fn common_blocks(st: Store, mut r: Rpc, count: u32) -> u32 needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { RpcError } {
+    let n = st.ix.height_count()
+    if n > count { n = count }
+    while n > 0 {
+        let hash: [u8; 32] = try { r.hash_at(n - 1)? } catch {
+            // The chain got shorter. Any other refusal says nothing about the block.
+            RpcError.Refused { code: OUT_OF_RANGE, message: _ } => [0; 32],
+            _ => ?,
+        }
+        if hash == st.ix.block(n - 1).hash { break }
+        n = n - 1
+    }
+    n
+}
+
+/// Brings the index to bitcoind's best chain, and publishes it. False when it was there already.
+pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { RpcError, std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    let have = st.ix.height_count()
+    let best = r.call("getbestblockhash", "[]")?
+    let best_hash = rpc_hash(rpc_result(std.json.Cursor.new(best.view_of()))?)?
+    // Requests are still answered from an older index when the last round ended early, or when
+    // the chain got shorter.
+    let pending = live.with { l => l.cat.version != st.cat.version }
+    if have > 0 && st.ix.block(have - 1).hash == best_hash {
+        if pending { publish(mut st, live, 0) }
+        return false
+    }
+    let count = r.block_count()? + 1
+    let common = common_blocks(st, mut r, count)?
+    if common == 0 && have > 0 { fail Corrupt { what: "the index is of another chain than bitcoind's (to start over, delete the index folder)" } }
+    if common == count && have - common > REORG_BLOCKS {
+        // The same chain with many blocks less: bitcoind is building its own index again, or was
+        // started from an old copy.
+        fail RpcError.Down { message: "bitcoind has fewer blocks than the index: waiting for it to catch up (to start over instead, delete the index folder)" }
+    }
+    if common < have {
+        std.sys.Stdio.eprintln("reorganization: blocks from height $common on are replaced")
+        st.pop_to(common)?
+    }
+    let from_tx = if pending { 0 } else { st.ix.tx_count() }
+    let step: u32 = 1
+    let shown = st.ix.height_count()
+    loop {
+        let from = st.ix.height_count()
+        if from >= count { break }
+        // Blocks near the tip don't share a segment with deeper ones.
+        let deep = from + REORG_BLOCKS < count
+        let end = if deep { count - REORG_BLOCKS } else { count }
+        let limit = if deep { DEEP_BATCH_BYTES } else { TIP_BATCH_BYTES }
+        let batch = Batch.new(from)
+        let prev: [u8; 32] = if from == 0 { [0; 32] } else { st.ix.block(from - 1).hash }
+        let at = from
+        let whole = true
+        while whole && at < end && batch.raw.len() < limit {
+            let to = if at + step < end { at + step } else { end }
+            let before = batch.raw.len()
+            whole = fetch_blocks(mut r, mut batch, mut prev, at, to)?
+            let got = batch.raw.len() - before
+            if got > FETCH_BYTES && step > 1 { step = step / 2 } else if got < FETCH_BYTES / 2 && step < FETCH_BLOCKS { step = step * 2 }
+            at = to
+        }
+        if batch.blocks.len() > 0 {
+            st.append(batch)?
+            while st.merge_step()? {}
+            // Half of a reorganization is never shown. A chain that stays shorter is shown by the
+            // next round.
+            if st.ix.height_count() >= have {
+                publish(mut st, live, from_tx)
+                from_tx = st.ix.tx_count()
+            }
+        }
+        // The next round finds out what changed.
+        if !whole { break }
+        if st.ix.height_count() - shown >= 5000 {
+            shown = st.ix.height_count()
+            std.sys.Stdio.eprintln("indexed $shown of $count blocks")
+        }
+    }
+    true
+}
+
+/// A transaction on its way into the mempool.
+struct Arrival {
+    id: Id,
+    raw: Vec<u8>,
+    weight: u64,
+    outputs: u64,
+    prevs: Vec<OutPoint>,
+    /// What the inputs spend, as far as it was found.
+    found: Vec<Option<Prevout>>,
+}
+
+/// The output that `prev` names, when it is in the chain.
+pub fn Index.output(ix: Index, prev: OutPoint) -> Option<Prevout> {
+    let .Some(tx) = ix.find_tx(prev.id) else { return .None }
+    let raw = ix.raw_tx(tx)
+    let .Some(o) = output_at(raw, prev.vout) else { return .None }
+    .Some(Prevout { value: o.value, script: cut(raw, o.script).to_vec() })
+}
+
+/// Reads a raw transaction; `None` when it is broken, or in the chain already.
+fn arrival_of(ix: Index, move raw: Vec<u8>) -> Option<Arrival> {
+    let at: u64 = 0
+    let t = try { take_tx(raw, mut at)? } catch { Truncated { .. } => return .None }
+    let id = t.txid(raw)
+    if ix.find_tx(id) is .Some(_) { return .None }
+    let outputs: u64 = 0
+    for i in 0..t.outputs.len() { outputs = outputs + t.outputs[i].value }
+    let prevs: Vec<OutPoint> = []
+    let found: Vec<Option<Prevout>> = []
+    for i in 0..t.inputs.len() {
+        let prev = OutPoint { id: t.inputs[i].prev_txid(raw), vout: t.inputs[i].prev_vout(raw) }
+        prevs.push(prev)
+        found.push(ix.output(prev))
+    }
+    let weight = t.weight()
+    .Some(Arrival { id: Id { raw: id }, raw: move raw, weight: weight, outputs: outputs, prevs: prevs, found: found })
+}
+
+/// Fills in what `a` still misses from the mempool. True when nothing is missing any more.
+fn Arrival.resolve(mut a: Arrival, pool: Mempool) -> bool {
+    for i in 0..a.prevs.len() {
+        if a.found[i] is .Some(_) { continue }
+        let out = pool.output(a.prevs[i])
+        if out is .None { return false }
+        a.found[i] = move out
+    }
+    true
+}
+
+fn Arrival.into_tx(move a: Arrival) -> MemTx {
+    let Arrival { id, raw, weight, outputs, prevs: _, found } = move a
+    let prevouts: Vec<Prevout> = []
+    let value: u64 = 0
+    for f in move found {
+        if move f is .Some(p) {
+            value = value + p.value
+            prevouts.push(move p)
+        }
+    }
+    MemTx { id: id, raw: move raw, prevouts: move prevouts, fee: if value > outputs { value - outputs } else { 0 }, weight: weight }
+}
+
+/// For `admit`: replace whatever conflicts, however new it is.
+pub const ANY_SEQ: u64 = 18446744073709551615
+
+/// Adds raw transactions to the mempool, except those in the chain already and those that spend
+/// something unknown. A conflicting transaction that arrived after number `seen` is newer than
+/// they are, and stays. False, with nothing done, when `ix` is not the published index any more.
+pub fn admit(ix: Index, live: std.sync.Mutex<Live>, move raws: Vec<Vec<u8>>, seen: u64) -> bool {
+    let waiting: Vec<Arrival> = []
+    for raw in move raws {
+        if arrival_of(ix, move raw) is .Some(a) { waiting.push(move a) }
+    }
+    live.with { l =>
+        if l.cat.version != ix.version { false } else {
+            // A child may come before its parent, so go around while that helps.
+            let more = true
+            while more {
+                more = false
+                let rest: Vec<Arrival> = []
+                let round = std.mem.replace(mut waiting, [])
+                for a in move round {
+                    if a.resolve(l.pool) {
+                        l.pool.add(a.into_tx(), seen)
+                        more = true
+                    } else {
+                        rest.push(move a)
+                    }
+                }
+                waiting = move rest
+            }
+            true
+        }
+    }
+}
+
+/// Brings the mempool in step with bitcoind's. `now` is in nanoseconds. False, with nothing done,
+/// when the index is not at bitcoind's best block: that block's transactions would be missing
+/// from both.
+pub fn sync_pool(st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { RpcError, std.sys.IoError } {
+    // A transaction that a request adds while bitcoind answers is not in the answer.
+    let seen = live.with { l => l.pool.seq }
+    let body = r.call("getrawmempool", "[false]")?
+    let listed: std.SecureMap<Id, bool> = std.SecureMap.new()?
+    try {
+        let ids = rpc_result(std.json.Cursor.new(body.view_of()))?
+        while ids.next_elem()? is .Some(one) { listed.insert(Id { raw: rpc_hash(one)? }, true) }
+    } catch {
+        std.json.Bad { .. } => fail bad_answer(),
+        _ => ?,
+    }
+    let best = r.call("getbestblockhash", "[]")?
+    let at = rpc_hash(rpc_result(std.json.Cursor.new(best.view_of()))?)?
+    if st.ix.block(st.ix.height_count() - 1).hash != at { return false }
+    let missing = live.with { l =>
+        let gone: Vec<Id> = []
+        let have = l.pool.txs.values_view()
+        for i in 0..have.len {
+            if have[i].seq <= seen && !listed.contains(have[i].tx.id) { gone.push(have[i].tx.id) }
+        }
+        for id in gone { l.pool.drop(id) }
+        let want: Vec<Id> = []
+        for id in listed.keys_view() {
+            if !l.pool.txs.contains(id) { want.push(id) }
+        }
+        l.pool.refresh_totals(now)
+        want
+    }
+    if missing.len() == 0 { return true }
+    let raws: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < missing.len() {
+        let to = min_u64(from + FETCH_TXS, missing.len())
+        let ask: Vec<str> = []
+        for i in from..to { ask.push("[\"${hash_text(missing[i].raw)}\",false]") }
+        let answers = r.batch("getrawtransaction", ask)?
+        try {
+            let all = std.json.Cursor.new(answers.view_of())
+            while all.next_elem()? is .Some(one) {
+                let result = try { rpc_result(one)? } catch {
+                    // It left the mempool meanwhile.
+                    RpcError.Refused { .. } => continue,
+                    _ => ?,
+                }
+                if unhex(rpc_text(result)?) is .Some(raw) { raws.push(move raw) }
+            }
+        } catch {
+            std.json.Bad { .. } => fail bad_answer(),
+            _ => ?,
+        }
+        from = to
+    }
+    admit(st.ix, live, move raws, seen)
+    live.with { l => l.pool.refresh_totals(now) }
+    true
+}

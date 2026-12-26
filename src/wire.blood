@@ -1,0 +1,153 @@
+// Byte-level helpers shared by every parser: little-endian reads, compact sizes, hashes, hex.
+namespace hematite
+
+/// The bytes ended before the value they should hold.
+@derive(Copy)
+pub struct Truncated { at: u64 }
+
+/// The view of `span` inside `raw`.
+pub fn cut(raw: [u8], span: std.bytes.Span) -> [u8] {
+    raw[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]
+}
+
+pub fn take_u8(raw: [u8], mut at: u64) -> u8 fails { Truncated } {
+    if at >= raw.len { fail Truncated { at: at } }
+    let v = raw[at]
+    at = at + 1
+    v
+}
+
+pub fn take_u32(raw: [u8], mut at: u64) -> u32 fails { Truncated } {
+    if at + 4 > raw.len { fail Truncated { at: at } }
+    let v = std.bytes.load_u32_le(raw, at)
+    at = at + 4
+    v
+}
+
+pub fn take_u64(raw: [u8], mut at: u64) -> u64 fails { Truncated } {
+    if at + 8 > raw.len { fail Truncated { at: at } }
+    let v = std.bytes.load_u64_le(raw, at)
+    at = at + 8
+    v
+}
+
+/// A Bitcoin compact size.
+pub fn take_size(raw: [u8], mut at: u64) -> u64 fails { Truncated } {
+    let first = take_u8(raw, mut at)?
+    if first < 0xfd { return first.to_u64() }
+    if first == 0xfd {
+        if at + 2 > raw.len { fail Truncated { at: at } }
+        let v = std.bytes.load_u16_le(raw, at)
+        at = at + 2
+        return v.to_u64()
+    }
+    if first == 0xfe { return take_u32(raw, mut at)?.to_u64() }
+    take_u64(raw, mut at)?
+}
+
+/// The next `len` bytes, as a span.
+pub fn take_span(raw: [u8], mut at: u64, len: u64) -> std.bytes.Span fails { Truncated } {
+    if len > raw.len || at > raw.len - len { fail Truncated { at: at } }
+    let s = std.bytes.Span { off: at.to_u32(), len: len.to_u32() }
+    at = at + len
+    s
+}
+
+pub fn push_size(mut out: std.bytes.Bytes, n: u64) {
+    if n < 0xfd {
+        out.push_byte(n.to_u8())
+    } else if n <= 0xffff {
+        out.push_byte(0xfd)
+        out.push_u16_le(n.to_u16())
+    } else if n <= 0xffffffff {
+        out.push_byte(0xfe)
+        out.push_u32_le(n.to_u32())
+    } else {
+        out.push_byte(0xff)
+        out.push_u64_le(n)
+    }
+}
+
+/// SHA-256 of SHA-256.
+pub fn sha256d(data: [u8]) -> [u8; 32] {
+    let once = std.crypto.sha256(data)
+    std.crypto.sha256(once)
+}
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+
+/// Appends `data` as lowercase hex.
+pub fn push_hex(mut out: std.bytes.Bytes, data: [u8]) {
+    for i in 0..data.len {
+        let b = data[i]
+        out.push_byte(HEX[(b >> 4).to_u64()])
+        out.push_byte(HEX[(b & 15).to_u64()])
+    }
+}
+
+/// Appends a hash the way Bitcoin prints it: bytes reversed, then hex.
+pub fn push_hash(mut out: std.bytes.Bytes, hash: [u8]) {
+    let n = hash.len
+    for i in 0..n {
+        let b = hash[n - 1 - i]
+        out.push_byte(HEX[(b >> 4).to_u64()])
+        out.push_byte(HEX[(b & 15).to_u64()])
+    }
+}
+
+fn nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Decodes hex of any case; `None` for an odd length or another character.
+pub fn unhex(text: [u8]) -> Option<Vec<u8>> {
+    if text.len % 2 != 0 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(text.len / 2)
+    for i in 0..text.len / 2 {
+        let .Some(hi) = nibble(text[2 * i]) else { return .None }
+        let .Some(lo) = nibble(text[2 * i + 1]) else { return .None }
+        out.push(hi * 16 + lo)
+    }
+    .Some(out)
+}
+
+/// Decodes 64 hex characters in print order (`reverse` for block hashes and txids).
+pub fn unhex32(text: [u8], reverse: bool) -> Option<[u8; 32]> {
+    if text.len != 64 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        let .Some(hi) = nibble(text[2 * i]) else { return .None }
+        let .Some(lo) = nibble(text[2 * i + 1]) else { return .None }
+        out[if reverse { 31 - i } else { i }] = hi * 16 + lo
+    }
+    .Some(out)
+}
+
+/// `hash` as printed text.
+pub fn hash_text(hash: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_hash(mut out, hash)
+    out.into_str_lossy()
+}
+
+pub fn hex_text(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len * 2)
+    push_hex(mut out, data)
+    out.into_str_lossy()
+}
+
+/// `text` as a decimal number; `None` for anything but digits, or more than a u64 holds.
+pub fn number_of(text: [u8]) -> Option<u64> {
+    if text.len == 0 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len {
+        if text[i] < 48 || text[i] > 57 { return .None }
+        let digit = (text[i] - 48).to_u64()
+        if n > (0xffffffffffffffff - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
+}
