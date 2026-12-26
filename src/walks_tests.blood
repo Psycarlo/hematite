@@ -14,7 +14,7 @@ priv fn coins_text(all: Vec<Utxo>) -> str {
 }
 
 /// Asks about the busy script with what is kept, and with nothing kept.
-priv fn same_answers(ix: Index, live: std.sync.Mutex<Live>, cat: Catalog) -> str needs { std.sys.Random } fails { std.sys.IoError, Stale, Refusal } {
+priv fn same_answers(ix: Index, live: std.sync.Mutex<Live>, cat: Catalog) -> str needs { std.sys.Random } fails { std.sys.IoError, Refusal } {
     let fresh = std.sync.Mutex.new(Live.new(cat)?)
     defer { let _ = std.sync.Mutex.into_inner(move fresh) }
     let script = script_hash_of(0x71)
