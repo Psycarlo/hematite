@@ -72,6 +72,17 @@ pub fn Network.folder(n: Network) -> str {
     }
 }
 
+/// What bitcoind calls the network.
+pub fn Network.chain(n: Network) -> str {
+    match n {
+        .Mainnet => "main",
+        .Testnet3 => "test",
+        .Testnet4 => "testnet4",
+        .Signet => "signet",
+        .Regtest => "regtest",
+    }
+}
+
 /// Default ports for bitcoind's RPC, the REST server, the Electrum server and the metrics page.
 fn Network.ports(n: Network) -> (u16, u16, u16, u16) {
     match n {

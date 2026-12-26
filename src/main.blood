@@ -17,6 +17,11 @@ fn wait_for_bitcoind(mut r: Rpc, net: Network) needs { std.sys.Fs, std.sys.Net, 
         let state = try {
             let body = r.call("getblockchaininfo", "[]")?
             let info = rpc_result(std.json.Cursor.new(body.view_of()))?
+            // Another chain would be indexed without complaint, and shown with wrong addresses.
+            let chain = info.field("chain")?.as_str()?
+            if chain != net.chain() {
+                fail BadOption.Wrong { message: "bitcoind is on the chain \"$chain\", but --network asks for \"${net.chain()}\"" }
+            }
             if info.field("pruned")?.as_bool()? {
                 fail BadOption.Wrong { message: "bitcoind is pruned, and Hematite needs all blocks" }
             }

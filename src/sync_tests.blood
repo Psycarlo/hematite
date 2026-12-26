@@ -18,6 +18,9 @@ priv fn fake_result(mut node: FakeNode, call: std.json.Cursor) -> str fails { st
     if method == "getblockcount" { return "\"result\":${node.len - 1},\"error\":null" }
     if method == "getbestblockhash" { return "\"result\":\"${node.hash_of(node.len - 1)}\",\"error\":null" }
     if method == "getrawmempool" { return "\"result\":[],\"error\":null" }
+    if method == "getblockchaininfo" {
+        return "\"result\":{\"chain\":\"regtest\",\"blocks\":${node.len - 1},\"headers\":${node.len - 1},\"initialblockdownload\":true,\"pruned\":false},\"error\":null"
+    }
     let params = call.field("params")?
     let .Some(first) = params.next_elem()? else { return "\"result\":null,\"error\":{\"code\":-1,\"message\":\"no parameters\"}" }
     if method == "getblockhash" {
@@ -165,5 +168,40 @@ test "the index follows a chain that gets shorter, longer, and unsure" {
         assert seen[2] == "refused -28 119 119"
         assert seen[3] == "ok 121"
         assert seen[4].starts_with("bitcoind has fewer blocks") && seen[4].ends_with(" 121 121")
+    }
+}
+
+/// What waiting for bitcoind ends with when `net` is asked for.
+priv fn wait_text(addr: std.sys.SocketAddr, net: Network) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let r = Rpc.new(addr, .Given { text: "a:b" })
+    defer { r.disconnect() }
+    try {
+        wait_for_bitcoind(mut r, net)?
+        "ok"
+    } catch {
+        BadOption.Shown { text } => text,
+        BadOption.Wrong { message } => message,
+    }
+}
+
+test "a bitcoind of another network is refused" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs, std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
+        let listener = std.os.into_raw(move l)
+        let state = std.sync.Mutex.new(FakeNode { blocks: long_chain(3), len: 3, refusals: 0, quit: false })
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let seen: Vec<str> = []
+        scope {
+            let fake = fork { run_fake(listener, state) }
+            for net in [Network.Regtest, Network.Mainnet, Network.Signet] { seen.push(wait_text(addr, net)) }
+            state.with { n => n.quit = true }
+            // Wakes `accept`, should the fake wait there.
+            try { std.sys.Net.close_quiet(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => () }
+            std.tasks.Task.join_ok(move fake)
+        }
+        assert seen[0] == "ok"
+        assert seen[1] == "bitcoind is on the chain \"regtest\", but --network asks for \"main\""
+        assert seen[2] == "bitcoind is on the chain \"regtest\", but --network asks for \"signet\""
     }
 }
