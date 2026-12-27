@@ -207,13 +207,13 @@ pub struct TxView {
 
 fn TxIn.outpoint(i: TxIn, raw: [u8]) -> OutPoint { OutPoint { id: i.prev_txid(raw), vout: i.prev_vout(raw) } }
 
-pub fn Index.tx_view(ix: Index, tx: u32) -> TxView fails { Truncated } {
-    let raw = ix.raw_tx(tx).to_vec()
+pub fn Index.tx_view(ix: Index, tx: u32) -> TxView needs { std.sys.Fs } fails { Truncated, Gone } {
+    let raw = ix.raw_tx(tx)?
     let at: u64 = 0
     let t = take_tx(raw, mut at)?
     let prevouts: Vec<Option<Prevout>> = Vec.with_capacity(t.inputs.len())
     for i in 0..t.inputs.len() {
-        prevouts.push(if t.inputs[i].is_null(raw) { .None } else { ix.output(t.inputs[i].outpoint(raw)) })
+        prevouts.push(if t.inputs[i].is_null(raw) { .None } else { ix.output(t.inputs[i].outpoint(raw))? })
     }
     TxView { raw: raw, tx: t, prevouts: prevouts, height: .Some(ix.height_of(tx)) }
 }
@@ -231,15 +231,14 @@ fn Mempool.tx_view(m: Mempool, id: Id) -> Option<TxView> fails { Truncated } {
 }
 
 /// The transaction `id`: from the chain, the mempool, or a block that was reorganized away.
-pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<TxView> fails { Stale, Truncated } {
+pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<TxView> needs { std.sys.Fs } fails { Stale, Truncated, Gone } {
     if ix.find_tx(id) is .Some(tx) { return .Some(ix.tx_view(tx)?) }
     let pooled = live.with { l =>
         l.expect(ix)?
         l.pool.tx_view(Id { raw: id })?
     }
     if pooled is .Some(_) { return pooled }
-    let .Some(old) = ix.orphaned_tx(id) else { return .None }
-    let raw = old.to_vec()
+    let .Some(raw) = ix.orphaned_tx(id) else { return .None }
     let at: u64 = 0
     let t = take_tx(raw, mut at)?
     let prevouts: Vec<Option<Prevout>> = []
@@ -249,7 +248,7 @@ pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<
             continue
         }
         let prev = t.inputs[i].outpoint(raw)
-        let found = ix.output(prev)
+        let found = ix.output(prev)?
         if found is .None { found = live.with { l => l.pool.output(prev) } }
         prevouts.push(move found)
     }

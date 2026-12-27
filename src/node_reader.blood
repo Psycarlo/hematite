@@ -1,0 +1,104 @@
+// Reads blocks and transactions where bitcoind keeps them, so that the index needs no copy of
+// its own of every block.
+//
+// The files are bitcoind's, and it may write them again: after it synced from nothing once more,
+// the same blocks are in other places, and are XORed with other bytes. So who reads something
+// says how to tell that it is the right thing, and the files are opened again before giving up.
+// They are read and not mapped, because a mapped file that gets shorter takes the process down.
+namespace hematite
+
+/// In the number of a block file: the file is one of bitcoind's, and not one of the index's.
+pub const NODE_BIT: u32 = 0x80000000
+
+/// bitcoind's folder of block files, when it can be used, and how many of its files one reader
+/// may keep open.
+pub struct NodeDir { path: Option<str>, open: u64 }
+
+/// Something that the index refers to is not in bitcoind's files.
+@derive(Copy)
+pub struct Gone {}
+
+linear struct NodeFile { number: u32, fd: std.os.Fd }
+
+pub linear struct NodeReader {
+    dir: NodeDir,
+    /// `None` until the first read.
+    mask: Option<u64>,
+    files: Vec<NodeFile>,
+    /// The file that makes room for the next one.
+    turn: u64,
+}
+
+pub fn NodeReader.new(dir: NodeDir) -> NodeReader { NodeReader { dir: dir.clone(), mask: .None, files: [], turn: 0 } }
+
+fn close_node_files(move all: Vec<NodeFile>) needs { std.sys.Fs } {
+    for f in move all {
+        let NodeFile { number: _, fd } = move f
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+pub fn NodeReader.close(move r: NodeReader) needs { std.sys.Fs } {
+    let NodeReader { dir: _, mask: _, files, turn: _ } = move r
+    close_node_files(move files)
+}
+
+/// Forgets everything about the files.
+fn NodeReader.reset(mut r: NodeReader) needs { std.sys.Fs } {
+    close_node_files(std.mem.replace(mut r.files, []))
+    r.mask = .None
+    r.turn = 0
+}
+
+/// Where in `files` the file with this number is, which is opened when it has to be.
+fn NodeReader.file(mut r: NodeReader, dir: str, number: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..r.files.len() {
+        if r.files[i].number == number { return i }
+    }
+    let new = NodeFile { number: number, fd: std.sys.Fs.open(node_file_path(dir, number), .Read)? }
+    if r.files.len() < max_u64(r.dir.open, 1) {
+        r.files.push(move new)
+        return r.files.len() - 1
+    }
+    let i = r.turn % r.files.len()
+    r.turn = i + 1
+    let NodeFile { number: _, fd } = std.mem.replace(mut r.files[i], move new)
+    std.sys.Fs.close_quiet(move fd)
+    i
+}
+
+/// Bytes `from..to` of file `number`, as they were before the XOR.
+pub fn NodeReader.read(mut r: NodeReader, number: u32, from: u64, to: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(dir) = r.dir.path.clone() else { fail std.sys.IoError { kind: .NotFound, path: "blk*.dat" } }
+    let mask = r.mask ?? (read_mask(dir)? ?? fail std.sys.IoError { kind: .Invalid, path: "$dir/xor.dat" })
+    r.mask = .Some(mask)
+    let i = r.file(dir, number)?
+    let out = std.sys.Fs.read_exact_at(r.files[i].fd, from, to - from)?
+    unmask_here(mut out, mask, from)
+    out
+}
+
+/// Bytes `from..to` of file `number`, for which `good` has to be true.
+pub fn NodeReader.fetch(mut r: NodeReader, number: u32, from: u64, to: u64, good: ([u8]) -> bool) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
+    for _ in 0..2 {
+        let got = try { Option<Vec<u8>>.Some(r.read(number, from, to)?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None }
+        if got is .Some(raw) {
+            if good(raw) { return raw }
+        }
+        // What is open may have been replaced.
+        r.reset()
+    }
+    fail Gone {}
+}
+
+/// Whether `raw` is the block with this hash. Its transactions were checked when it was indexed.
+fn is_block(raw: [u8], hash: [u8; 32]) -> bool { raw.len > HEADER_LEN && sha256d(raw[0..HEADER_LEN]) == hash }
+
+/// Whether `raw` is the transaction `id`, and nothing more.
+fn is_tx(raw: [u8], id: [u8; 32]) -> bool {
+    try {
+        let at: u64 = 0
+        let tx = take_tx(raw, mut at)?
+        at == raw.len && tx.txid(raw) == id
+    } catch { Truncated { .. } => false }
+}

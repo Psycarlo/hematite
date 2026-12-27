@@ -6,6 +6,7 @@ namespace hematite
 
 pub linear struct Store {
     dir: str,
+    node: NodeDir,
     next: u32,
     cat: Catalog,
     ix: Index,
@@ -84,7 +85,8 @@ fn parse_manifest(text: str) -> (u32, Catalog) fails { Corrupt } {
 }
 
 /// Opens the index in `dir`, or starts an empty one.
-pub fn open_store(dir: str) -> Store needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+/// `node` is where bitcoind keeps the blocks that the index has no copy of.
+pub fn open_store(dir: str, node: NodeDir) -> Store needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
     std.sys.Fs.make_dir_all(dir)?
     let path = "$dir/manifest"
     let next: u32 = 0
@@ -98,18 +100,18 @@ pub fn open_store(dir: str) -> Store needs { std.sys.Fs } fails { std.sys.IoErro
         next = n
         cat = c
     }
-    let ix = Index.new(dir)
+    let ix = Index.new(dir, node)
     if !ix.follow(cat) {
         ix.close()
         fail Corrupt { what: "a file of the index is missing or broken" }
     }
-    let st = Store { dir: dir.clone(), next: next, cat: cat, ix: move ix, touched: Touched.new() }
+    let st = Store { dir: dir.clone(), node: node.clone(), next: next, cat: cat, ix: move ix, touched: Touched.new() }
     st.sweep()
     st
 }
 
-pub fn Store.close(move st: Store) {
-    let Store { dir: _, next: _, cat: _, ix, touched: _ } = move st
+pub fn Store.close(move st: Store) needs { std.sys.Fs } {
+    let Store { dir: _, node: _, next: _, cat: _, ix, touched: _ } = move st
     ix.close()
 }
 
@@ -171,17 +173,18 @@ fn Store.touch(mut st: Store, at: u64) {
     }
 }
 
-/// Indexes `batch`, which must follow the tip.
-pub fn Store.append(mut st: Store, batch: Batch) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
-    let file = st.take_id()
+/// Indexes `batch`, which must follow the tip. Its blocks are copied unless all of them are in
+/// bitcoind's files.
+pub fn Store.append(mut st: Store, batch: Batch) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone } {
+    let file: Option<u32> = if batch.is_placed() { .None } else { .Some(st.take_id()) }
     let id = st.take_id()
     let table = build_segment(st.ix, batch, file)?
     if !roots_match(table.view_of(), read_layout(table.view_of())?) { fail Corrupt { what: "a block has other transactions than its header says" } }
-    write_new(block_path(st.dir, file), batch.raw.view_of())?
+    if file is .Some(f) { write_new(block_path(st.dir, f), batch.raw.view_of())? }
     write_new(segment_path(st.dir, id), table.view_of())?
     let cat = st.cat.clone_of()
     cat.segments.push(SegmentRef { id: id, from: batch.from, blocks: batch.blocks.len().to_u32(), bytes: table.len() })
-    cat.files.push(file)
+    if file is .Some(f) { cat.files.push(f) }
     st.commit(move cat)?
     st.touch(st.ix.segments.len() - 1)
 }
@@ -211,17 +214,20 @@ pub fn Store.pop_to(mut st: Store, keep: u32) needs { std.sys.Fs } fails { std.s
     st.commit(move cat)?
 }
 
-fn drop_files(mut cat: Catalog, gone: Vec<u32>) {
-    let rest: Vec<u32> = []
-    for id in cat.files {
+fn drop_files(mut cat: Catalog, gone: Vec<u32>) { cat.files = without(cat.files, gone) }
+
+/// The numbers in `all` that are not in `gone`.
+fn without(all: Vec<u32>, gone: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in all {
         let keep = loop (i: u64 = 0) {
             if i == gone.len() { break true }
             if gone[i] == id { break false }
             continue(i + 1)
         }
-        if keep { rest.push(id) }
+        if keep { out.push(id) }
     }
-    cat.files = rest
+    out
 }
 
 /// Which neighbours to merge next: the newest pair where the older one is at most twice the
@@ -251,12 +257,135 @@ pub fn Store.merge_step(mut st: Store) -> bool needs { std.sys.Fs, std.tasks.Tas
 
 /// Replaces segments `from..to` with one.
 pub fn Store.merge_run(mut st: Store, from: u64, to: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt } {
-    let files: Vec<u32> = []
+    let found = st.find_copied(from, to)
+    st.rewrite(from, to, found)?
+}
+
+/// Where bitcoind has the blocks of segments `from..to` that the index has copies of. Nothing when
+/// a reorganization can still reach them.
+fn Store.find_copied(st: Store, from: u64, to: u64) -> NodeFiles needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(dir) = st.node.path.clone() else { return NodeFiles.none() }
+    let last = st.ix.segments[to - 1].layout
+    if last.from + last.blocks + REORG_BLOCKS > st.ix.height_count() { return NodeFiles.none() }
+    st.find_rows(dir, from, to) { row => row.file & NODE_BIT == 0 }
+}
+
+/// Looks in bitcoind's files for the blocks of segments `from..to` from the first to the last one
+/// for which `wanted` is true.
+fn Store.find_rows(st: Store, dir: str, from: u64, to: u64, wanted: (BlockRow) -> bool) -> NodeFiles needs { std.sys.Fs, std.tasks.Tasks } {
+    let first: Option<u32> = .None
+    let end: u32 = 0
+    let tip: [u8; 32] = [0; 32]
     for i in from..to {
-        for f in st.ix.segments[i].files() { files.push(f) }
+        let height = st.ix.segments[i].layout.from
+        for row in st.ix.segments[i].rows() {
+            if wanted(row) {
+                if first is .None { first = .Some(height) }
+                end = height + 1
+                tip = row.hash
+            }
+            height = height + 1
+        }
     }
-    let moved: Vec<Moved> = []
+    let .Some(low) = first else { return NodeFiles.none() }
+    try { find_blocks(dir, tip, low, end)? } catch { std.sys.IoError { .. } => NodeFiles.none() }
+}
+
+/// Whether some blocks are only in bitcoind's files.
+pub fn Store.refers(st: Store) -> bool {
+    for i in 0..st.ix.segments.len() {
+        for row in st.ix.segments[i].rows() {
+            if row.file & NODE_BIT != 0 { return true }
+        }
+    }
+    false
+}
+
+/// How many blocks `looks_right` tries.
+const TRIED_BLOCKS: u64 = 64
+
+/// Whether some of the blocks that the index has no copy of, the newest among them, are in
+/// bitcoind's files where the index says they are.
+pub fn Store.looks_right(st: Store) -> bool needs { std.sys.Fs } {
+    let n = st.ix.height_count()
+    while n > 0 && st.ix.block(n - 1).file & NODE_BIT == 0 { n = n - 1 }
+    if n == 0 { return true }
+    for i in 0..TRIED_BLOCKS {
+        let b = st.ix.block(((n - 1).to_u64() * i / (TRIED_BLOCKS - 1)).to_u32())
+        if b.file & NODE_BIT == 0 { continue }
+        try { st.ix.bytes_at(b.file, b.at, b.at + HEADER_LEN) { raw => sha256d(raw) == b.hash }? } catch { Gone {} => return false }
+    }
+    true
+}
+
+/// Looks through bitcoind's files for all the blocks that the index has no copy of.
+pub fn Store.find_referred(st: Store) -> NodeFiles needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(dir) = st.node.path.clone() else { return NodeFiles.none() }
+    st.find_rows(dir, 0, st.ix.segments.len()) { row => row.file & NODE_BIT != 0 }
+}
+
+/// Whether `found` has every block that the index has no copy of, where the index says it is.
+pub fn Store.agrees(st: Store, found: NodeFiles) -> bool {
+    for i in 0..st.ix.segments.len() {
+        let height = st.ix.segments[i].layout.from
+        for row in st.ix.segments[i].rows() {
+            if row.file & NODE_BIT != 0 {
+                if !found.has_block(height, row) || found.place(height) != (Place { file: row.file, at: row.at }) { return false }
+            }
+            height = height + 1
+        }
+    }
+    true
+}
+
+/// Writes one segment again whose blocks are in other places of bitcoind's files than it says, if
+/// there is one.
+pub fn Store.mend_step(mut st: Store, found: NodeFiles) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt } {
+    for i in 0..st.ix.segments.len() {
+        let height = st.ix.segments[i].layout.from
+        for row in st.ix.segments[i].rows() {
+            if row.file & NODE_BIT != 0 && found.has_block(height, row) && found.place(height) != (Place { file: row.file, at: row.at }) {
+                st.rewrite(i, i + 1, found)?
+                return true
+            }
+            height = height + 1
+        }
+    }
+    false
+}
+
+/// Whether the index's own copy of a block, if it has one, is what bitcoind has at `place`.
+fn Store.is_same(st: Store, row: BlockRow, place: Place) -> bool needs { std.sys.Fs } {
+    if row.file & NODE_BIT != 0 { return true }
+    let end = row.at + row.size.to_u64()
+    let own = st.ix.file_bytes(row.file)[row.at..end]
+    try {
+        st.ix.bytes_at(place.file, place.at, place.at + own.len) { raw => std.bytes.eq(raw, own) }?
+        true
+    } catch { Gone {} => false }
+}
+
+/// Replaces segments `from..to` with one. The blocks that `found` has are read from there from now
+/// on, and small files with the others are joined.
+fn Store.rewrite(mut st: Store, from: u64, to: u64, found: NodeFiles) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt } {
+    let places: Vec<Place> = []
+    let files: Vec<u32> = []
     let gone: Vec<u32> = []
+    for i in from..to {
+        let height = st.ix.segments[i].layout.from
+        for row in st.ix.segments[i].rows() {
+            if found.has_block(height, row) && st.is_same(row, found.place(height)) {
+                places.push(found.place(height))
+                note_file(mut gone, row.file)
+            } else {
+                places.push(Place { file: row.file, at: row.at })
+                note_file(mut files, row.file)
+            }
+            height = height + 1
+        }
+    }
+    // A file goes only when none of its blocks is needed.
+    gone = without(gone, files)
     let added: Vec<u32> = []
     let k: u64 = 0
     while k < files.len() {
@@ -277,7 +406,9 @@ pub fn Store.merge_run(mut st: Store, from: u64, to: u64) needs { std.sys.Fs, st
             for i in k..end {
                 let data = st.ix.file_bytes(files[i])
                 std.sys.Fs.write_all(fd, data)?
-                moved.push(Moved { from: files[i], to: id, base: base })
+                for n in 0..places.len() {
+                    if places[n].file == files[i] { places[n] = Place { file: id, at: places[n].at + base } }
+                }
                 base = base + data.len
                 gone.push(files[i])
             }
@@ -287,7 +418,7 @@ pub fn Store.merge_run(mut st: Store, from: u64, to: u64) needs { std.sys.Fs, st
         k = end
     }
     let id = st.take_id()
-    let l = st.write_table(from, to, moved, id)?
+    let l = st.write_table(from, to, places, id)?
     let cat = st.cat.clone_of()
     let segments: Vec<SegmentRef> = []
     for i in 0..cat.segments.len() {
@@ -303,7 +434,7 @@ pub fn Store.merge_run(mut st: Store, from: u64, to: u64) needs { std.sys.Fs, st
     st.commit(move cat)?
 }
 
-fn Store.write_table(st: Store, from: u64, to: u64, moved: Vec<Moved>, id: u32) -> Layout needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+fn Store.write_table(st: Store, from: u64, to: u64, places: Vec<Place>, id: u32) -> Layout needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(segment_path(st.dir, id), .Truncate)?
     defer { std.sys.Fs.close_quiet(move fd) }
     let tables: Vec<TableView> = []
@@ -311,7 +442,7 @@ fn Store.write_table(st: Store, from: u64, to: u64, moved: Vec<Moved>, id: u32) 
     for s in st.ix.segments {
         if s.layout.from >= first && tables.len() < to - from { tables.push(TableView { raw: s.table.view_of(), layout: s.layout }) }
     }
-    let l = write_merged(tables, moved, fd)?
+    let l = write_merged(tables, places, fd)?
     std.sys.Fs.sync(fd, .Ordered)?
     l
 }

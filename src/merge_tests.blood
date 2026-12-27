@@ -155,13 +155,13 @@ test "a wide chain is the same built at once, and merged in any way" {
         for i in 0..12 { blocks.push(w.block(if i % 5 == 4 { 0 } else { 5000 + 1300 * i })) }
         let batch = Batch.new(0)
         for b in blocks { batch.push(b) }
-        let whole = open_store("/whole")?
+        let whole = open_store("/whole", no_node())?
         defer whole.close()
         whole.append(batch)?
         check_wide(whole.ix, w)
         let want = only_table(whole.ix)
 
-        let small = open_store("/small")?
+        let small = open_store("/small", no_node())?
         defer small.close()
         for b in blocks { add(mut small, b)? }
         assert small.cat.segments.len() == 12
@@ -172,7 +172,7 @@ test "a wide chain is the same built at once, and merged in any way" {
         check_wide(small.ix, w)
 
         // Several times, a few at a time.
-        let steps = open_store("/steps")?
+        let steps = open_store("/steps", no_node())?
         defer steps.close()
         for b in blocks { add(mut steps, b)? }
         steps.merge_run(3, 8)?

@@ -2,7 +2,7 @@ namespace hematite
 
 /// A server thread's state over the index in "/ix".
 priv fn test_worker(st: Store) -> Worker needs { std.sys.Fs } {
-    let ix = Index.new("/ix")
+    let ix = Index.new("/ix", no_node())
     ix.follow(st.cat)
     let site = Site { net: .Regtest, utxos_limit: 2, cors: .None, history_limit: 100, banner: "hello", serves: .Rest }
     Worker { ix: ix, site: site, subs: Subs.new(std.crypto.SipKey.from_bytes([7; 16])), chunks: [] }
@@ -23,7 +23,7 @@ priv fn script_path(byte: u8) -> str { "/scripthash/${hex_text(script_hash_of(by
 test "replies about the chain" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         for i in 0..4 { add(mut st, c.blocks[i])? }
         let live = std.sync.Mutex.new(Live.new(st.cat)?)
@@ -57,7 +57,7 @@ test "replies about the chain" {
 test "a worker moves to the published chain" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         for i in 0..3 { add(mut st, c.blocks[i])? }
         let live = std.sync.Mutex.new(Live.new(st.cat)?)
@@ -79,7 +79,7 @@ test "a worker moves to the published chain" {
 test "replies about the mempool" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         for i in 0..4 { add(mut st, c.blocks[i])? }
         let live = std.sync.Mutex.new(Live.new(st.cat)?)
@@ -123,7 +123,7 @@ test "replies about the mempool" {
 
 test "packages that are not a list of strings" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         add(mut st, small_chain().blocks[0])?
         let live = std.sync.Mutex.new(Live.new(st.cat)?)
@@ -148,7 +148,7 @@ test "packages that are not a list of strings" {
 test "a broadcast without bitcoind says so" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         add(mut st, c.blocks[0])?
         let live = std.sync.Mutex.new(Live.new(st.cat)?)

@@ -27,7 +27,7 @@ priv fn same_answers(ix: Index, live: std.sync.Mutex<Live>, cat: Catalog) -> str
 test "a long history is not read twice" {
     provide { std.sys.Random.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let zero: [u8; 32] = [0; 32]
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         let live = std.sync.Mutex.new(Live.new(st.cat)?)
         defer { let _ = std.sync.Mutex.into_inner(move live) }

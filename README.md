@@ -16,7 +16,9 @@ Hematite reads blocks from Bitcoin Core, keeps its own index and serves wallets 
 
 - [Blood](https://github.com/anomalyco/blood) 0.0.23
 - [Bitcoin Core](https://bitcoincore.org), not pruned (`txindex` is not needed)
-- For mainnet, about 1.2 TB of fast disk on top of Bitcoin Core's own data. This is an estimate, because Hematite keeps its own copy of the blocks and has not indexed the full chain yet.
+- For mainnet, about 400 GB of fast disk on top of Bitcoin Core's own data. This is an estimate, because Hematite has not indexed the full chain yet.
+
+Hematite keeps no copy of old blocks. It reads them from Bitcoin Core's `blocks` folder, so run both on the same machine, let Hematite read that folder and leave its files in place. With `--jsonrpc-import` it keeps its own copy instead, which takes about 800 GB more.
 
 ### 1. Build
 

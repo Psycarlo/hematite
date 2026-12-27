@@ -6,10 +6,6 @@
 // write different places of the file at the same time.
 namespace hematite
 
-/// Where a block file's bytes went when files were joined.
-@derive(Copy)
-pub struct Moved { from: u32, to: u32, base: u64 }
-
 /// Bytes on their way to one place in a file.
 struct Sink { at: u64, buf: std.bytes.Bytes }
 
@@ -283,22 +279,20 @@ fn merged_layout(parts: Vec<TableView>) -> Layout {
     Layout.new(parts[0].layout.from, blocks, parts[0].layout.first_tx, txs, spends, rows, 0)
 }
 
-/// Writes the table of the segment that replaces `parts` to `fd`.
-fn write_merged(parts: Vec<TableView>, moved: Vec<Moved>, fd: std.os.Fd) -> Layout needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Writes the table of the segment that replaces `parts` to `fd`. `places` says where each of its
+/// blocks is.
+fn write_merged(parts: Vec<TableView>, places: Vec<Place>, fd: std.os.Fd) -> Layout needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let l = merged_layout(parts)
     let blocks = std.bytes.Bytes.with_capacity(l.txs_at - l.blocks_at)
+    let n: u64 = 0
     for i in 0..parts.len() {
         let raw = parts[i].raw
         for b in 0..parts[i].layout.blocks {
             let at = parts[i].layout.blocks_at + b.to_u64() * BLOCK_ROW
             let row = load_block_row(raw, at)
-            for m in moved {
-                if m.from == row.file {
-                    row.file = m.to
-                    row.at = row.at + m.base
-                    break
-                }
-            }
+            row.file = places[n].file
+            row.at = places[n].at
+            n = n + 1
             push_block_row(mut blocks, row, raw[at + 32..at + 32 + HEADER_LEN])
         }
     }
@@ -337,13 +331,22 @@ fn write_merged(parts: Vec<TableView>, moved: Vec<Moved>, fd: std.os.Fd) -> Layo
     l
 }
 
-/// The block files that a segment's blocks are in, in chain order.
-pub fn Segment.files(s: Segment) -> Vec<u32> {
+/// The rows of a segment's blocks, in chain order.
+fn Segment.rows(s: Segment) -> Vec<BlockRow> {
     let raw = s.table.view_of()
-    let out: Vec<u32> = []
-    for b in 0..s.layout.blocks {
-        let id = std.bytes.load_u32_le(raw, s.layout.blocks_at + b.to_u64() * BLOCK_ROW + 120)
-        if out.len() == 0 || out[out.len() - 1] != id { out.push(id) }
-    }
+    let out: Vec<BlockRow> = Vec.with_capacity(s.layout.blocks.to_u64())
+    for b in 0..s.layout.blocks { out.push(load_block_row(raw, s.layout.blocks_at + b.to_u64() * BLOCK_ROW)) }
     out
+}
+
+/// The index's own block files that a segment's blocks are in, in chain order.
+pub fn Segment.files(s: Segment) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for row in s.rows() { note_file(mut out, row.file) }
+    out
+}
+
+/// Adds `id` to the end of `files`, unless it is there already or is one of bitcoind's files.
+fn note_file(mut files: Vec<u32>, id: u32) {
+    if id & NODE_BIT == 0 && (files.len() == 0 || files[files.len() - 1] != id) { files.push(id) }
 }

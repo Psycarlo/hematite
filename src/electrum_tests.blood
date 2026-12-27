@@ -40,7 +40,7 @@ priv fn call(mut c: Conn, mut w: Worker, live: std.sync.Mutex<Live>, method: str
 test "answers about the chain" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let chain = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         for i in 0..4 { add(mut st, chain.blocks[i])? }
         let live = std.sync.Mutex.new(Live.new(st.cat)?)
@@ -113,7 +113,7 @@ test "answers about the chain" {
 test "lines, arrays and nonsense" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let chain = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         add(mut st, chain.blocks[0])?
         let live = std.sync.Mutex.new(Live.new(st.cat)?)
@@ -170,7 +170,7 @@ priv fn plain_proof(leaves: Vec<[u8; 32]>, pos: u64) -> (Vec<[u8; 32]>, [u8; 32]
 
 test "proofs for headers over several chunks" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         let batch = Batch.new(0)
         for b in long_chain(2100) { batch.push(b) }

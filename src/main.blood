@@ -44,9 +44,11 @@ fn wait_for_bitcoind(mut r: Rpc, net: Network) needs { std.sys.Fs, std.sys.Net, 
 
 /// Brings the index and the mempool up to date once. False when bitcoind can't be asked.
 /// Anything wrong with the index itself is a failure: the next start picks up from what is
-/// safely on disk.
+/// safely on disk. Blocks that are not where they were in bitcoind's files are looked for in the
+/// next round.
 fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     try {
+        mend(mut st, mut r, live)?
         // What the last round left to merge, unless some of a reorganization is still missing.
         if live.with({ l => l.cat.version == st.cat.version }) { merge_all(mut st, live)? }
         // Until both are from the same moment.
@@ -69,6 +71,10 @@ fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_di
             shown = text
             false
         },
+        Gone {} => {
+            live.with { l => l.lose(l.cat.version) }
+            false
+        },
         _ => ?,
     }
 }
@@ -88,14 +94,14 @@ fn open_listener(addr: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { 
     } catch { e => fail BadOption.Wrong { message: "can't listen on ${addr.text()}: ${io_message(e)}" } }
 }
 
-fn new_worker(o: Options, key: std.crypto.SipKey, serves: Service) -> Worker {
+fn new_worker(o: Options, node: NodeDir, key: std.crypto.SipKey, serves: Service) -> Worker {
     let site = Site { net: o.net, utxos_limit: o.utxos_limit, cors: o.cors.clone(), history_limit: o.history_limit, banner: o.banner.clone(), serves: serves }
-    Worker.new(o.db_dir, move site, key)
+    Worker.new(o.db_dir, node, move site, key)
 }
 
 /// Server thread `server`.
-fn run_server(o: Options, key: std.crypto.SipKey, serves: Service, server: u64, listener: i32, most: u64, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
-    let w = new_worker(o, key, serves)
+fn run_server(o: Options, node: NodeDir, key: std.crypto.SipKey, serves: Service, server: u64, listener: i32, most: u64, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let w = new_worker(o, node, key, serves)
     try { serve(listener, server, most, jobs, done, ears, mut w, live)? } catch {
         e => {
             std.sys.Stdio.eprintln("the server stopped: ${io_message(e)}")
@@ -105,8 +111,8 @@ fn run_server(o: Options, key: std.crypto.SipKey, serves: Service, server: u64, 
     w.close()
 }
 
-fn run_helper(o: Options, key: std.crypto.SipKey, login: Login, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let w = new_worker(o, key, .Rest)
+fn run_helper(o: Options, node: NodeDir, key: std.crypto.SipKey, login: Login, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let w = new_worker(o, node, key, .Rest)
     let r = Rpc.new(o.daemon_addr, login)
     run_errands(jobs, done, ears, mut w, mut r, live)
     r.disconnect()
@@ -148,10 +154,17 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     close_raw(open_listener(o.monitoring_addr)?)
     let r = Rpc.new(o.daemon_addr, login)
     wait_for_bitcoind(mut r, o.net)?
-    let st = open_store(o.db_dir)?
+    let node = NodeDir { path: o.blocks_dir.clone(), open: node_files_each(files, o.threads) }
+    let st = open_store(o.db_dir, node)?
     defer { st.close() }
     let live = std.sync.Mutex.new(Live.new(st.cat)?)
     defer { let _ = std.sync.Mutex.into_inner(move live) }
+    if st.refers() {
+        if o.blocks_dir is .None {
+            fail BadOption.Wrong { message: "the index needs bitcoind's block files: start it without --jsonrpc-import, or delete the index folder to build it again" }
+        }
+        if !st.looks_right() { live.with { l => l.lose(l.cat.version) } }
+    }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(MAX_JOBS)
     defer { std.sync.Channel.close_drain(move jobs) { move j => { let _ = drop_job(move j) } } }
     let done: std.sync.Mutex<Vec<Done>> = std.sync.Mutex.new([])
@@ -164,6 +177,11 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     defer { std.sync.Channel.close_drain(move bell) { move _b => () } }
     let shown = ""
     while !follow_chain(mut st, mut r, live, o.blocks_dir, mut shown)? { std.sys.Clock.sleep(std.time.seconds(1)) }
+    // What is still lost now was looked for, unless bitcoind had less blocks just before.
+    if live.with({ l => l.is_lost() }) { follow_chain(mut st, mut r, live, o.blocks_dir, mut shown)? }
+    if live.with({ l => l.is_lost() }) {
+        fail BadOption.Wrong { message: "blocks of the index are not in the files in ${o.blocks_dir ?? ""} (see --blocks-dir), or can't be read there" }
+    }
     let (most, talks) = conns_per_thread(files, o.threads)
     let rest = open_listener(o.http_addr)?
     let electrum = open_listener(o.electrum_addr)?
@@ -171,10 +189,10 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     std.sys.Stdio.eprintln("height ${st.ix.height_count() - 1}, serving on http://${o.http_addr.text()} and for Electrum on ${o.electrum_addr.text()}")
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for i in 0..o.threads { all.push(fork { run_server(o, key, .Rest, i, rest, most, jobs, done, ears, live) }) }
-        for i in 0..o.threads { all.push(fork { run_server(o, key, .Electrum, o.threads + i, electrum, talks, jobs, done, ears, live) }) }
-        all.push(fork { run_server(o, key, .Metrics, 2 * o.threads, metrics, most, jobs, done, ears, live) })
-        for i in 0..HELPERS { all.push(fork { run_helper(o, key, login, jobs, done, ears, live) }) }
+        for i in 0..o.threads { all.push(fork { run_server(o, node, key, .Rest, i, rest, most, jobs, done, ears, live) }) }
+        for i in 0..o.threads { all.push(fork { run_server(o, node, key, .Electrum, o.threads + i, electrum, talks, jobs, done, ears, live) }) }
+        all.push(fork { run_server(o, node, key, .Metrics, 2 * o.threads, metrics, most, jobs, done, ears, live) })
+        for i in 0..HELPERS { all.push(fork { run_helper(o, node, key, login, jobs, done, ears, live) }) }
         all.push(fork { run_watcher(o, login, bell) })
         let failed: Option<str> = .None
         let told: (u64, u64) = (0, 0)

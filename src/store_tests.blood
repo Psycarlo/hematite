@@ -88,8 +88,11 @@ priv fn history_text(ix: Index, byte: u8) -> str {
     out.into_str_lossy()
 }
 
+/// An index that knows no block files of bitcoind.
+fn no_node() -> NodeDir { NodeDir { path: .None, open: 1 } }
+
 /// Appends one block to the store as a segment of its own.
-priv fn add(mut st: Store, block: Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+priv fn add(mut st: Store, block: Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone } {
     let batch = Batch.new(st.ix.height_count())
     batch.push(block)
     st.append(batch)?
@@ -130,13 +133,13 @@ priv fn small_chain() -> Chain {
 }
 
 /// The answers for the small chain are the same however its blocks are split into segments.
-priv fn check_small_chain(ix: Index, c: Chain) {
+priv fn check_small_chain(ix: Index, c: Chain) needs { std.sys.Fs } fails { Gone } {
     assert ix.height_count() == 4
     assert ix.tx_count() == 8
     for i in 0..8 {
         let n = ix.find_tx(c.ids[i]) ?? 99
         assert n == i.to_u32()
-        assert std.bytes.eq(ix.raw_tx(n), c.raws[i])
+        assert std.bytes.eq(ix.raw_tx(n)?, c.raws[i])
         assert std.bytes.eq(ix.txid(n), c.ids[i])
     }
     assert ix.find_tx(script_hash_of(1)) is .None
@@ -144,7 +147,7 @@ priv fn check_small_chain(ix: Index, c: Chain) {
     for i in 0..8 { assert ix.height_of(i.to_u32()) == heights[i] }
     for h in 0..4 {
         let b = ix.block(h.to_u32())
-        assert std.bytes.eq(ix.raw_block(h.to_u32()), c.blocks[h])
+        assert std.bytes.eq(ix.raw_block(h.to_u32())?, c.blocks[h])
         assert std.bytes.eq(ix.header(h.to_u32()), c.blocks[h][0..80])
         assert (ix.find_block(b.hash) ?? 99) == h.to_u32()
         assert b.weight == c.blocks[h].len().to_u32() * 4
@@ -161,33 +164,33 @@ priv fn check_small_chain(ix: Index, c: Chain) {
 }
 
 /// Makes an index of the first block; returns the number of its segment.
-priv fn first_segment(c: Chain) -> u32 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
-    let st = open_store("/ix")?
+priv fn first_segment(c: Chain) -> u32 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone } {
+    let st = open_store("/ix", no_node())?
     defer st.close()
     add(mut st, c.blocks[0])?
     st.cat.segments[0].id
 }
 
-priv fn check_reopened(c: Chain) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
-    let again = open_store("/ix")?
+priv fn check_reopened(c: Chain) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt, Gone } {
+    let again = open_store("/ix", no_node())?
     defer again.close()
-    check_small_chain(again.ix, c)
+    check_small_chain(again.ix, c)?
 }
 
 test "one block per segment, merged step by step, and reopened" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         for i in 0..4 { add(mut st, c.blocks[i])? }
         assert st.cat.segments.len() == 4
-        check_small_chain(st.ix, c)
-        while st.merge_step()? { check_small_chain(st.ix, c) }
+        check_small_chain(st.ix, c)?
+        while st.merge_step()? { check_small_chain(st.ix, c)? }
         assert st.cat.segments.len() < 4
         st.merge_run(0, st.cat.segments.len())?
         assert st.cat.segments.len() == 1
         assert st.cat.files.len() == 1
-        check_small_chain(st.ix, c)
+        check_small_chain(st.ix, c)?
         st.sweep()
         assert std.sys.Fs.list("/ix")?.len() == 3
         check_reopened(c)?
@@ -197,20 +200,20 @@ test "one block per segment, merged step by step, and reopened" {
 test "a whole chain in one batch" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         let batch = Batch.new(0)
         for i in 0..4 { batch.push(c.blocks[i]) }
         st.append(batch)?
         assert st.cat.segments.len() == 1
-        check_small_chain(st.ix, c)
+        check_small_chain(st.ix, c)?
     }
 }
 
 test "a reorganization takes blocks out and keeps their transactions" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         for i in 0..4 { add(mut st, c.blocks[i])? }
         st.pop_to(3)?
@@ -230,7 +233,7 @@ test "a reorganization takes blocks out and keeps their transactions" {
         assert (st.ix.find_tx(sha256d(other)) ?? 99) == 7
         assert history_text(st.ix, 0x63) == "fund 3:0 19; fund 5:0 80; spend 7:0 80 of 5:0; "
         // Orphans are still there after a restart.
-        let again = open_store("/ix")?
+        let again = open_store("/ix", no_node())?
         defer again.close()
         assert again.ix.orphaned_tx(c.ids[7]) is .Some(_)
     }
@@ -240,7 +243,7 @@ test "a coinbase that comes again replaces the first one" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let zero: [u8; 32] = [0; 32]
         let same = make_coinbase(0, 50, 0x61)
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         let first = make_block(0, zero, [same.clone()])
         let second = make_block(1, sha256d(first[0..80]), [make_coinbase(1, 50, 0x61)])
@@ -268,7 +271,7 @@ test "a coinbase that comes again replaces the first one" {
 test "blocks that spend unknown outputs are refused and change nothing" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         add(mut st, c.blocks[0])?
         let refused = try {
@@ -289,7 +292,7 @@ test "a missing file makes the index refuse to open" {
         let id = first_segment(c)?
         std.sys.Fs.remove(segment_path("/ix", id))?
         let refused = try {
-            open_store("/ix")?.close()
+            open_store("/ix", no_node())?.close()
             false
         } catch {
             Corrupt { .. } => true,
@@ -338,7 +341,7 @@ test "the search in a hash table finds what a plain one does" {
 test "many outputs of old transactions spent in one batch" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let zero: [u8; 32] = [0; 32]
-        let st = open_store("/ix")?
+        let st = open_store("/ix", no_node())?
         defer st.close()
         let first = make_coinbase(0, 9, 0x61)
         // More transactions than one thread reads, with three outputs each.
