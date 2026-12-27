@@ -44,11 +44,22 @@ priv fn make_coinbase(tag: u32, value: u64, byte: u8) -> Vec<u8> {
     out.into_vec()
 }
 
+/// The Merkle root of a block with `txs`.
+priv fn root_of(txs: Vec<Vec<u8>>) -> [u8; 32] {
+    let ids: Vec<[u8; 32]> = []
+    for i in 0..txs.len() {
+        let at: u64 = 0
+        ids.push(try { take_tx(txs[i], mut at)?.txid(txs[i]) } catch { Truncated { .. } => [0; 32] })
+    }
+    let levels = merkle_levels(ids)
+    levels[levels.len() - 1][0]
+}
+
 priv fn make_block(nonce: u32, prev: [u8; 32], txs: Vec<Vec<u8>>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_u32_le(4)
     out.push_bytes(prev)
-    for _ in 0..32 { out.push_byte(7) }
+    out.push_bytes(root_of(txs))
     out.push_u32_le(1700000000 + nonce)
     out.push_u32_le(0x207fffff)
     out.push_u32_le(nonce)
