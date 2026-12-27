@@ -4,8 +4,13 @@ namespace hematite
 /// Raw blocks of consecutive heights, back to back.
 pub struct Batch { from: u32, raw: std.bytes.Bytes, blocks: Vec<RawBlock> }
 
+/// `spot` is where bitcoind has the block, when the index should read it there later.
 @derive(Copy)
-pub struct RawBlock { at: u64, size: u32 }
+pub struct RawBlock { at: u64, size: u32, spot: Option<Place> }
+
+/// Where a block is: its first byte is at `at` in the block file `file`.
+@derive(Copy, Eq)
+pub struct Place { file: u32, at: u64 }
 
 /// An input spends an output that no indexed transaction has.
 @derive(Copy)
@@ -14,8 +19,16 @@ pub struct MissingOutput { tx: u32 }
 pub fn Batch.new(from: u32) -> Batch { Batch { from: from, raw: std.bytes.Bytes.new(), blocks: [] } }
 
 pub fn Batch.push(mut b: Batch, block: [u8]) {
-    b.blocks.push(RawBlock { at: b.raw.len(), size: block.len.to_u32() })
+    b.blocks.push(RawBlock { at: b.raw.len(), size: block.len.to_u32(), spot: .None })
     b.raw.push_bytes(block)
+}
+
+/// Whether bitcoind's files have every block of `b`.
+pub fn Batch.is_placed(b: Batch) -> bool {
+    for r in b.blocks {
+        if r.spot is .None { return false }
+    }
+    true
 }
 
 /// The first 8 bytes of a hash, and the number of what it names.
@@ -149,7 +162,7 @@ fn share_blocks(batch: Batch, first_tx: u32) -> (Vec<u32>, Vec<BlockShare>) fail
     (counts, out)
 }
 
-fn ParsedShare.read(mut p: ParsedShare, batch: Batch, share: BlockShare, file: u32) fails { Truncated } {
+fn ParsedShare.read(mut p: ParsedShare, batch: Batch, share: BlockShare, file: Option<u32>) fails { Truncated } {
     let raw = batch.raw.view_of()
     let tx = share.first_tx
     for i in share.from..share.to {
@@ -186,13 +199,14 @@ fn ParsedShare.read(mut p: ParsedShare, batch: Batch, share: BlockShare, file: u
             tx = tx + 1
         }
         if at != end { fail Truncated { at: at } }
+        let place = if file is .Some(f) { Place { file: f, at: b.at } } else { b.spot ?? fail Truncated { at: b.at } }
         push_block_row(mut p.block_rows, BlockRow {
             hash: hash,
             first_tx: tx - n.to_u32(),
             txs: n.to_u32(),
-            file: file,
+            file: place.file,
             size: b.size,
-            at: b.at,
+            at: place.at,
             weight: weight.to_u32(),
         }, cut(raw, header))
     }
@@ -201,7 +215,7 @@ fn ParsedShare.read(mut p: ParsedShare, batch: Batch, share: BlockShare, file: u
     p.changes.sort_unstable_by { a, b => ScriptChange.order(a, b) }
 }
 
-fn read_share(batch: Batch, share: BlockShare, file: u32) -> ParsedShare {
+fn read_share(batch: Batch, share: BlockShare, file: Option<u32>) -> ParsedShare {
     let p = ParsedShare {
         first_tx: share.first_tx,
         block_rows: std.bytes.Bytes.new(),
@@ -316,39 +330,95 @@ fn Index.find_spent(ix: Index, raw: [u8], open: Vec<Vec<OpenInput>>) -> Vec<Vec<
 /// Outputs that one thread reads. Each may be a page from the disk.
 const OUTPUTS_EACH: u64 = 64
 
+/// Transactions with no more than `NEAR_BYTES` between them are read from bitcoind's files at once,
+/// up to `RUN_BYTES` of them.
+const NEAR_BYTES: u64 = 8192
+const RUN_BYTES: u64 = 262144
+
+/// The spends that one thread looked up, and what they change.
+struct SpentShare { changes: Vec<ScriptChange>, missing: Option<u32>, gone: bool }
+
+/// Notes what `spends[i]` and the ones after it that spend outputs of the same transaction change;
+/// `raw` is that transaction. Returns where they end, or `None` when it has no such output.
+fn SpentShare.note(mut s: SpentShare, spends: [SpendRow], i: u64, raw: [u8]) -> Option<u64> {
+    let tx = spends[i].key >> 32
+    let k = i
+    try {
+        let w = walk_outputs(raw)?
+        while k < spends.len && spends[k].key >> 32 == tx {
+            let .Some(o) = w.output(raw, (spends[k].key & 0xffffffff).to_u32())? else {
+                s.missing = .Some(spends[k].tx)
+                return .None
+            }
+            s.changes.push(spends[k].change(hold(raw, o)))
+            k = k + 1
+        }
+    } catch { Truncated { .. } => {
+        s.missing = .Some(spends[k].tx)
+        return .None
+    } }
+    .Some(k)
+}
+
+/// Where the spends of the transaction that `spends[i]` spends an output of end.
+fn same_tx(spends: [SpendRow], i: u64) -> u64 {
+    let k = i + 1
+    while k < spends.len && spends[k].key >> 32 == spends[i].key >> 32 { k = k + 1 }
+    k
+}
+
+fn SpentShare.read(mut s: SpentShare, spends: [SpendRow], tables: Vec<TableView>, files: Vec<FileView>, mut node: NodeReader) needs { std.sys.Fs } fails { Gone } {
+    let i: u64 = 0
+    while i < spends.len {
+        let p = tx_place(tables, (spends[i].key >> 32).to_u32())
+        if p.file & NODE_BIT == 0 {
+            let .Some(next) = s.note(spends, i, file_in(files, p.file)[p.from..p.to]) else { return }
+            i = next
+            continue
+        }
+        // The transactions that are close behind it in the same file.
+        let run: Vec<TxPlace> = [p]
+        let to = p.to
+        let k = same_tx(spends, i)
+        while k < spends.len {
+            let q = tx_place(tables, (spends[k].key >> 32).to_u32())
+            if q.file != p.file || q.from < to || q.from > to + NEAR_BYTES || q.to > p.from + RUN_BYTES { break }
+            run.push(q)
+            to = q.to
+            k = same_tx(spends, k)
+        }
+        let raw = node.fetch(p.file ^ NODE_BIT, p.from, to) { raw =>
+            for r in run {
+                if !is_tx(raw[r.from - p.from..r.to - p.from], r.id) { return false }
+            }
+            true
+        }?
+        for r in run {
+            let .Some(next) = s.note(spends, i, raw[r.from - p.from..r.to - p.from]) else { return }
+            i = next
+        }
+    }
+}
+
 /// What the inputs in `spends` change: reads the outputs that they spend.
-fn Index.read_spent(ix: Index, spends: Vec<SpendRow>) -> Vec<Vec<ScriptChange>> needs { std.tasks.Tasks } fails { MissingOutput } {
+fn Index.read_spent(ix: Index, spends: Vec<SpendRow>) -> Vec<Vec<ScriptChange>> needs { std.sys.Fs, std.tasks.Tasks } fails { MissingOutput, Gone } {
     let tables: Vec<TableView> = Vec.with_capacity(ix.segments.len())
     for s in ix.segments { tables.push(TableView { raw: s.table.view_of(), layout: s.layout }) }
     let files: Vec<FileView> = Vec.with_capacity(ix.files.len())
     for f in ix.files { files.push(FileView { id: f.id, raw: f.map.view_of() }) }
+    let dir = ix.node.with { r => NodeDir { path: r.dir.path.clone(), open: 1 } }
     let found = std.tasks.par_map(shares(spends.len(), OUTPUTS_EACH)) { p =>
-        let out = Lookup.new()
-        let i = p.from
-        while i < p.to {
-            let tx = (spends[i].key >> 32).to_u32()
-            let raw = tx_in(tables, files, tx)
-            let got = try {
-                let w = walk_outputs(raw)?
-                // The spends of one transaction's outputs are next to each other.
-                loop {
-                    if i == p.to || (spends[i].key >> 32).to_u32() != tx { break true }
-                    let .Some(o) = w.output(raw, (spends[i].key & 0xffffffff).to_u32())? else { break false }
-                    out.changes.push(spends[i].change(hold(raw, o)))
-                    i = i + 1
-                }
-            } catch { Truncated { .. } => false }
-            if !got {
-                out.missing = .Some(spends[i].tx)
-                break
-            }
-        }
+        let out = SpentShare { changes: [], missing: .None, gone: false }
+        let node = NodeReader.new(dir)
+        defer node.close()
+        try { out.read(spends.view_of()[p.from..p.to], tables, files, mut node)? } catch { Gone {} => { out.gone = true } }
         out.changes.sort_unstable_by { a, b => ScriptChange.order(a, b) }
         out
     }
     let out: Vec<Vec<ScriptChange>> = []
     for f in move found {
-        let Lookup { spends: _, changes, left: _, missing } = move f
+        let SpentShare { changes, missing, gone } = move f
+        if gone { fail Gone {} }
         if missing is .Some(tx) { fail MissingOutput { tx: tx } }
         out.push(move changes)
     }
@@ -389,8 +459,8 @@ fn push_fence(mut out: std.bytes.Bytes, t: Table) {
 }
 
 /// The table of the segment that holds `batch`, which must follow the last block of `ix`.
-/// `file` is the block file that the raw blocks go to.
-pub fn build_segment(ix: Index, batch: Batch, file: u32) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { Truncated, MissingOutput } {
+/// `file` is the block file that the raw blocks go to; `None` when bitcoind's files are enough.
+pub fn build_segment(ix: Index, batch: Batch, file: Option<u32>) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { Truncated, MissingOutput, Gone } {
     let first_tx = ix.tx_count()
     let (counts, blocks) = share_blocks(batch, first_tx)?
     let txs: u32 = 0

@@ -30,14 +30,16 @@ pub linear struct Index {
     segments: Vec<Segment>,
     files: Vec<BlockFile>,
     orphans: Vec<Segment>,
+    /// For the blocks that only bitcoind's files have.
+    node: std.sync.Mutex<NodeReader>,
 }
 
 pub fn segment_path(dir: str, id: u32) -> str { "$dir/$id.seg" }
 
 pub fn block_path(dir: str, id: u32) -> str { "$dir/$id.blk" }
 
-pub fn Index.new(dir: str) -> Index {
-    Index { dir: dir.clone(), version: 0, segments: [], files: [], orphans: [] }
+pub fn Index.new(dir: str, node: NodeDir) -> Index {
+    Index { dir: dir.clone(), version: 0, segments: [], files: [], orphans: [], node: std.sync.Mutex.new(NodeReader.new(node)) }
 }
 
 fn close_map(move m: std.ReadMap) {
@@ -63,8 +65,9 @@ fn close_files(move all: Vec<BlockFile>) {
     for f in move all { close_file(move f) }
 }
 
-pub fn Index.close(move ix: Index) {
-    let Index { dir: _, version: _, segments, files, orphans } = move ix
+pub fn Index.close(move ix: Index) needs { std.sys.Fs } {
+    let Index { dir: _, version: _, segments, files, orphans, node } = move ix
+    std.sync.Mutex.into_inner(move node).close()
     close_segments(move segments)
     close_segments(move orphans)
     close_files(move files)
@@ -231,11 +234,19 @@ pub fn Index.header(ix: Index, height: u32) -> [u8] {
 }
 
 /// The whole raw block at `height`, which must be indexed.
-pub fn Index.raw_block(ix: Index, height: u32) -> [u8] {
-    let b = ix.block(height)
-    ix.file_bytes(b.file)[b.at..b.at + b.size.to_u64()]
+pub fn Index.raw_block(ix: Index, height: u32) -> Vec<u8> needs { std.sys.Fs } fails { Gone } { ix.block_bytes(ix.block(height))? }
+
+fn Index.block_bytes(ix: Index, b: BlockRow) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
+    ix.bytes_at(b.file, b.at, b.at + b.size.to_u64()) { raw => is_block(raw, b.hash) }?
 }
 
+/// Bytes `from..to` of a block file. `good` has to be true for what comes from bitcoind's files.
+fn Index.bytes_at(ix: Index, file: u32, from: u64, to: u64, good: ([u8]) -> bool) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
+    if file & NODE_BIT == 0 { return ix.file_bytes(file)[from..to].to_vec() }
+    ix.node.with { r => r.fetch(file ^ NODE_BIT, from, to, good)? }
+}
+
+/// The bytes of one of the index's own block files.
 fn Index.file_bytes(ix: Index, id: u32) -> [u8] {
     let at = ix.file_at(id) ?? 0
     ix.files[at].map.view_of()
@@ -332,28 +343,32 @@ fn place_in(raw: [u8], l: Layout, tx: u32) -> (u32, u64, u64) {
 fn Segment.place(s: Segment, tx: u32) -> (u32, u64, u64) { place_in(s.table.view_of(), s.layout, tx) }
 
 /// The raw bytes of transaction number `tx`.
-pub fn Index.raw_tx(ix: Index, tx: u32) -> [u8] {
-    let (file, from, to) = ix.segments[segment_of_tx(ix.segments, tx)].place(tx)
-    ix.file_bytes(file)[from..to]
+pub fn Index.raw_tx(ix: Index, tx: u32) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
+    let i = segment_of_tx(ix.segments, tx)
+    ix.tx_bytes(ix.segments[i], tx)?
+}
+
+fn Index.tx_bytes(ix: Index, s: Segment, tx: u32) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
+    let (file, from, to) = s.place(tx)
+    ix.bytes_at(file, from, to) { raw => is_tx(raw, load32(s.table.view_of(), s.layout.tx_row(tx))) }?
 }
 
 /// The raw bytes of a transaction that a reorganization took out of the chain.
-pub fn Index.orphaned_tx(ix: Index, id: [u8; 32]) -> Option<[u8]> {
+pub fn Index.orphaned_tx(ix: Index, id: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } {
     for i in 0..ix.orphans.len() {
         if ix.orphans[i].find_tx(id) is .Some(tx) {
-            let (file, from, to) = ix.orphans[i].place(tx)
-            return .Some(ix.file_bytes(file)[from..to])
+            return try { .Some(ix.tx_bytes(ix.orphans[i], tx)?) } catch { Gone {} => .None }
         }
     }
     .None
 }
 
 /// The raw bytes of a block that a reorganization took out of the chain.
-pub fn Index.orphaned_block(ix: Index, hash: [u8; 32]) -> Option<[u8]> {
+pub fn Index.orphaned_block(ix: Index, hash: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } {
     for i in 0..ix.orphans.len() {
         let .Some(h) = ix.orphans[i].find_block(hash) else { continue }
         let b = load_block_row(ix.orphans[i].table.view_of(), ix.orphans[i].block_at(h))
-        return .Some(ix.file_bytes(b.file)[b.at..b.at + b.size.to_u64()])
+        return try { .Some(ix.block_bytes(b)?) } catch { Gone {} => .None }
     }
     .None
 }
@@ -424,20 +439,30 @@ struct TableView { raw: [u8], layout: Layout }
 @derive(Copy)
 struct FileView { id: u32, raw: [u8] }
 
-/// The raw bytes of transaction number `tx`.
-fn tx_in(tables: Vec<TableView>, files: Vec<FileView>, tx: u32) -> [u8] from { files } {
+/// Where the raw bytes of transaction number `tx` are: the file, from where, to where, and the
+/// txid that they have to have.
+@derive(Copy)
+struct TxPlace { file: u32, from: u64, to: u64, id: [u8; 32] }
+
+fn tx_place(tables: Vec<TableView>, tx: u32) -> TxPlace {
     let lo: u64 = 0
     let hi = tables.len()
     while lo + 1 < hi {
         let mid = (lo + hi) / 2
         if tables[mid].layout.first_tx <= tx { lo = mid } else { hi = mid }
     }
-    let (file, from, to) = place_in(tables[lo].raw, tables[lo].layout, tx)
+    let t = tables[lo]
+    let (file, from, to) = place_in(t.raw, t.layout, tx)
+    TxPlace { file: file, from: from, to: to, id: load32(t.raw, t.layout.tx_row(tx)) }
+}
+
+/// The bytes of the index's own block file `id`.
+fn file_in(files: Vec<FileView>, id: u32) -> [u8] from { files } {
     let lo: u64 = 0
     let hi = files.len()
     while lo + 1 < hi {
         let mid = (lo + hi) / 2
-        if files[mid].id <= file { lo = mid } else { hi = mid }
+        if files[mid].id <= id { lo = mid } else { hi = mid }
     }
-    files[lo].raw[from..to]
+    files[lo].raw
 }

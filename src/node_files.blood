@@ -17,6 +17,9 @@ struct Spot { hash: [u8; 32], prev: [u8; 32], at: u64, file: u32, size: u32 }
 /// bitcoind's files, and where in them the blocks from height `from` on are.
 pub struct NodeFiles { dir: str, mask: u64, from: u32, spots: Vec<Spot> }
 
+/// No blocks at all.
+pub fn NodeFiles.none() -> NodeFiles { NodeFiles { dir: "", mask: 0, from: 0, spots: [] } }
+
 /// What comes before a block: the network, and the size.
 const SPOT_HEAD: u64 = 8
 
@@ -60,13 +63,26 @@ fn read_mask(dir: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoErr
     .Some(std.bytes.load_u64_le(raw.view_of(), 0))
 }
 
+/// The mask for what is at `at` in a file.
+fn mask_at(mask: u64, at: u64) -> u64 {
+    let turn = (at % 8 * 8).to_u32()
+    if turn == 0 { mask } else { (mask >> turn) | (mask << (64 - turn)) }
+}
+
 /// Copies `from`, which was at `at` in a file, to the start of `to`, and takes the XOR off it.
 fn unmask(from: [u8], mut to: [u8], mask: u64, at: u64) {
-    let turn = (at % 8 * 8).to_u32()
-    let m = if turn == 0 { mask } else { (mask >> turn) | (mask << (64 - turn)) }
+    let m = mask_at(mask, at)
     let words = from.len / 8
     for i in 0..words { std.bytes.store_u64_le_slice(mut to, 8 * i, std.bytes.load_u64_le(from, 8 * i) ^ m) }
     for i in 8 * words..from.len { to[i] = from[i] ^ ((m >> (i % 8 * 8).to_u32()) & 0xff).to_u8() }
+}
+
+/// Takes the XOR off `data`, which was at `at` in a file.
+fn unmask_here(mut data: [u8], mask: u64, at: u64) {
+    let m = mask_at(mask, at)
+    let words = data.len / 8
+    for i in 0..words { std.bytes.store_u64_le_slice(mut data, 8 * i, std.bytes.load_u64_le(data, 8 * i) ^ m) }
+    for i in 8 * words..data.len { data[i] = data[i] ^ ((m >> (i % 8 * 8).to_u32()) & 0xff).to_u8() }
 }
 
 /// The blocks in file number `file`. What can't be read is left out: those blocks are missing then,
@@ -154,6 +170,19 @@ pub fn NodeFiles.has(f: NodeFiles, height: u32) -> bool {
     height >= f.from && (height - f.from).to_u64() < f.spots.len()
 }
 
+/// Where the block at `height` is, which the files have.
+pub fn NodeFiles.place(f: NodeFiles, height: u32) -> Place {
+    let s = f.spots[(height - f.from).to_u64()]
+    Place { file: s.file | NODE_BIT, at: s.at }
+}
+
+/// Whether the block at `height` is this one, and the files have it.
+pub fn NodeFiles.has_block(f: NodeFiles, height: u32, b: BlockRow) -> bool {
+    if !f.has(height) { return false }
+    let s = f.spots[(height - f.from).to_u64()]
+    s.hash == b.hash && s.size == b.size
+}
+
 /// Reads the blocks from `height` on, which the files have, until they come to `limit` bytes.
 /// `None` when something else is there now.
 pub fn NodeFiles.read(f: NodeFiles, height: u32, limit: u64) -> Option<Batch> needs { std.sys.Fs, std.tasks.Tasks } {
@@ -162,7 +191,7 @@ pub fn NodeFiles.read(f: NodeFiles, height: u32, limit: u64) -> Option<Batch> ne
     let total: u64 = 0
     let i = first
     while i < f.spots.len() && total < limit {
-        batch.blocks.push(RawBlock { at: total, size: f.spots[i].size })
+        batch.blocks.push(RawBlock { at: total, size: f.spots[i].size, spot: .Some(f.place(height + (i - first).to_u32())) })
         total = total + f.spots[i].size.to_u64()
         i = i + 1
     }

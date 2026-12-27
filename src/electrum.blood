@@ -474,7 +474,7 @@ pub fn Talk.leave_all(mut t: Talk, fd: i32, mut subs: Subs) {
 }
 
 /// Appends the result of a request.
-fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, c: Call) fails { Fault, Stale, Truncated } {
+fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, c: Call) needs { std.sys.Fs } fails { Fault, Stale, Truncated, Gone } {
     let m = c.method
     if m == "blockchain.scripthash.subscribe" {
         push_status_text(mut out, t.subscribe(fd, mut w, live, Id { raw: c.hash()? })?)
@@ -567,6 +567,10 @@ fn Talk.answer(mut t: Talk, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, 
             Stale {} => continue,
             Fault { code, message } => return fault_text(c.id, Fault { code: code, message: message }),
             Truncated { .. } => break,
+            Gone {} => {
+                live.with { l => l.lose(w.ix.version) }
+                return fault_text(c.id, trouble(UNREADABLE))
+            },
         }
     }
     fault_text(c.id, trouble("internal error"))

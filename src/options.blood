@@ -39,8 +39,10 @@ Usage: hematite [options]
   --network NAME            mainnet, testnet, testnet4, signet or regtest (mainnet)
   --db-dir DIR              where the index is kept (./db)
   --daemon-dir DIR          bitcoind's data directory (~/.bitcoin)
-  --blocks-dir DIR          bitcoind's folder of blk*.dat files (blocks, in the above)
-  --jsonrpc-import          ask bitcoind for every block, and don't read its files
+  --blocks-dir DIR          bitcoind's folder of blk*.dat files (blocks, in the above),
+                            which have to stay: the index has no copy of old blocks
+  --jsonrpc-import          ask bitcoind for every block, don't read its files, and keep
+                            a copy of every block
   --daemon-rpc-addr ADDR    bitcoind's RPC address (127.0.0.1, the network's port)
   --cookie USER:PASSWORD    login for bitcoind (default: its .cookie file)
   --http-addr ADDR          where the REST server listens (127.0.0.1:3000)

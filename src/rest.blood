@@ -30,11 +30,11 @@ pub linear struct Worker {
 }
 
 /// `key` is a secret number.
-pub fn Worker.new(dir: str, move site: Site, key: std.crypto.SipKey) -> Worker {
-    Worker { ix: Index.new(dir), site: move site, subs: Subs.new(key), chunks: [] }
+pub fn Worker.new(dir: str, node: NodeDir, move site: Site, key: std.crypto.SipKey) -> Worker {
+    Worker { ix: Index.new(dir, node), site: move site, subs: Subs.new(key), chunks: [] }
 }
 
-pub fn Worker.close(move w: Worker) {
+pub fn Worker.close(move w: Worker) needs { std.sys.Fs } {
     let Worker { ix, site: _, subs: _, chunks: _ } = move w
     ix.close()
 }
@@ -56,6 +56,9 @@ const PACKAGE_LIMIT: u64 = 25
 /// How long fee estimates are good for.
 const FEES_NS: u64 = 60000000000
 
+/// What a request gets that needs a block which is not where it was in bitcoind's files.
+pub const UNREADABLE: str = "This can't be read from bitcoind's files at the moment"
+
 /// How often a request is tried while the index changes under it, a millisecond apart.
 const TRIES: u32 = 1000
 
@@ -69,10 +72,8 @@ fn json_reply(move body: std.bytes.Bytes, ttl: u32) -> Reply {
     Reply { status: 200, kind: "application/json", ttl: .Some(ttl), body: move body }
 }
 
-fn raw_reply(data: [u8], ttl: u32) -> Reply {
-    let body = std.bytes.Bytes.with_capacity(data.len)
-    body.push_bytes(data)
-    Reply { status: 200, kind: "application/octet-stream", ttl: .Some(ttl), body: body }
+fn raw_reply(move data: Vec<u8>, ttl: u32) -> Reply {
+    Reply { status: 200, kind: "application/octet-stream", ttl: .Some(ttl), body: std.bytes.Bytes.from_vec(move data) }
 }
 
 /// How long something in the block at `height` may be cached; `None` for something unconfirmed.
@@ -160,6 +161,10 @@ pub fn Worker.answer(mut w: Worker, live: std.sync.Mutex<Live>, q: Request) -> O
             Stale {} => continue,
             Refusal { status, message } => return .Some(text_reply(status, message, .None)),
             Truncated { .. } => break,
+            Gone {} => {
+                live.with { l => l.lose(w.ix.version) }
+                return .Some(text_reply(503, UNREADABLE, .None))
+            },
         }
     }
     .Some(text_reply(500, "Internal error", .None))
@@ -176,7 +181,7 @@ pub fn Worker.run_errand(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, 
     } catch { Refusal { status, message } => text_reply(status, message, .None) }
 }
 
-fn Worker.route(mut w: Worker, live: std.sync.Mutex<Live>, q: Request, p: Vec<str>) -> Reply fails { Refusal, Stale, Truncated } {
+fn Worker.route(mut w: Worker, live: std.sync.Mutex<Live>, q: Request, p: Vec<str>) -> Reply needs { std.sys.Fs } fails { Refusal, Stale, Truncated, Gone } {
     if w.site.serves == .Metrics { return metrics_page(w.ix, live)? }
     let n = p.len()
     let found: Option<Reply> = .None
@@ -240,7 +245,7 @@ fn Worker.get_blocks(w: Worker, p: Vec<str>) -> Option<Reply> fails { Refusal, T
     .Some(json_reply(out, TTL_SHORT))
 }
 
-fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> fails { Refusal, Truncated } {
+fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs } fails { Refusal, Truncated, Gone } {
     let n = p.len()
     let what = if n > 2 { p[2] } else { "" }
     // Only an existing endpoint complains about the hash.
@@ -278,7 +283,7 @@ fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> fails { Refusal, Tr
         return .Some(json_reply(out, TTL_LONG))
     }
     if what == "header" { return .Some(text_reply(200, hex_text(w.ix.header(h)), .Some(TTL_LONG))) }
-    if what == "raw" { return .Some(raw_reply(w.ix.raw_block(h), TTL_LONG)) }
+    if what == "raw" { return .Some(raw_reply(w.ix.raw_block(h)?, TTL_LONG)) }
     let b = w.ix.block(h)
     if what == "txid" {
         if nth >= b.txs.to_u64() { fail not_there("tx index out of range") }
@@ -325,7 +330,7 @@ fn pool_views(ix: Index, live: std.sync.Mutex<Live>, key: [u8; 32]) -> Vec<TxVie
     }
 }
 
-fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> fails { Refusal, Stale, Truncated } {
+fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs } fails { Refusal, Stale, Truncated, Gone } {
     let n = p.len()
     let txs = n >= 3 && p[2] == "txs"
     let chain = txs && n >= 4 && p[3] == "chain"
@@ -372,7 +377,7 @@ fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Opti
     .Some(json_reply(out, TTL_SHORT))
 }
 
-fn Worker.get_tx(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> fails { Refusal, Stale, Truncated } {
+fn Worker.get_tx(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs } fails { Refusal, Stale, Truncated, Gone } {
     let n = p.len()
     let what = if n > 2 { p[2] } else { "" }
     let short = what == "hex" || what == "raw" || what == "status" || what == "merkle-proof" || what == "merkleblock-proof" || what == "outspends"
