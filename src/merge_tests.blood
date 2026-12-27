@@ -184,3 +184,22 @@ test "a wide chain is the same built at once, and merged in any way" {
         assert std.bytes.eq(only_table(steps.ix).view_of(), want.view_of())
     }
 }
+
+test "blocks that pay nobody can be merged" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        let prev: [u8; 32] = [0; 32]
+        for h in 0u32..3 {
+            let block = make_block(h, prev, [make_coinbase(h, 0, 0x6a)])
+            prev = sha256d(block[0..80])
+            let batch = Batch.new(h)
+            batch.push(block)
+            st.append(batch)?
+        }
+        st.merge_run(0, 3)?
+        assert st.cat.segments.len() == 1
+        assert st.ix.height_count() == 3
+        assert st.ix.find_block(prev) == .Some(2)
+    }
+}

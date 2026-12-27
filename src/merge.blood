@@ -319,6 +319,7 @@ fn write_merged(parts: Vec<TableView>, places: Vec<Place>, fd: std.os.Fd) -> Lay
     }
     blocks.clear()
     push_keys(mut blocks, sort_runs(keys))
+    blocks.resize(l.spends.at - l.block_index_at, 0)
     let _ = std.sys.Fs.write_at(fd, l.block_index_at, blocks.view_of())?
 
     tables.clear()
