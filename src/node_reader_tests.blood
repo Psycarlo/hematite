@@ -392,11 +392,12 @@ test "a transaction can be read when one that it spends from can't" {
     }
 }
 
-/// How starts end when bitcoind has 1310 blocks: with an index of the first 150 and the right
-/// folder, a wrong one, and one where a block that has to be read is damaged; and with an index of
-/// 1200 that are others from 290 on, when the rest is where it was, and when it is not. Then how
-/// many blocks the index has, and how many of them only bitcoind has.
-priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone, RpcError } {
+/// How starts end when bitcoind has `blocks` and the index the first ones of these or of `other`:
+/// for each start the folder, whether they are of `other`, how many, and how many in a segment.
+/// `/right` has the blocks where they were and `/moved` elsewhere, in `/damaged` block 149 is
+/// damaged, and there is no `/none`. Then how many blocks the index has, how many of them only
+/// bitcoind has, and if they look right.
+priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>, other: Vec<Vec<u8>>, starts: Vec<(str, bool, u32, u32)>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone, RpcError } {
     let r = Rpc.new(addr, .Given { text: "a:b" })
     defer { r.disconnect() }
     let wrong = blocks.clone()
@@ -406,16 +407,14 @@ priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>) -> Vec<str> 
     put_blocks("/damaged", wrong, 25, TEST_MASK)?
     put_blocks("/moved", blocks, 33, TEST_MASK >> 3)?
     let seen: Vec<str> = []
-    let other = spending_chain(290)
-    for i in 290u32..1200 { other.push(make_block(i, hash_in(other, i.to_u64() - 1), [make_coinbase(i + 5000, 50, 0x61)])) }
-    for (dir, n) in [("/right", 150u32), ("/none", 150), ("/damaged", 150), ("/right", 1200), ("/moved", 1200)] {
-        let old = if n == 1200 { other.clone() } else { blocks.clone() }
+    for (dir, of_other, n, step) in starts {
+        let old = if of_other { other.clone() } else { blocks.clone() }
         put_blocks("/n", old, 25, TEST_MASK)?
         let ix = "/ix$dir$n"
         {
             let st = open_store(ix, some_node("/n"))?
             defer { st.close() }
-            add_some(mut st, old, 0, n, 150, .Some("/n"))?
+            add_some(mut st, old, 0, n, step, .Some("/n"))?
         }
         let st = open_store(ix, some_node(dir))?
         defer { st.close() }
@@ -423,33 +422,58 @@ priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>) -> Vec<str> 
         defer { let _ = std.sync.Mutex.into_inner(move live) }
         let shown = ""
         let good = start_up(mut st, mut r, live, .Some(dir.clone()), mut shown)?
-        seen.push("$good ${st.ix.height_count()} ${referred(st.ix)}")
+        seen.push("$good ${st.ix.height_count()} ${referred(st.ix)} ${st.looks_right()}")
+    }
+    seen
+}
+
+/// `start_story` with a bitcoind that answers.
+priv fn see_starts(blocks: Vec<Vec<u8>>, other: Vec<Vec<u8>>, starts: Vec<(str, bool, u32, u32)>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
+    let listener = std.os.into_raw(move l)
+    let state = std.sync.Mutex.new(FakeNode { blocks: blocks.clone(), len: blocks.len(), refusals: 0, given: 0, quit: false })
+    defer { let _ = std.sync.Mutex.into_inner(move state) }
+    let seen: Vec<str> = []
+    scope {
+        let fake = fork { run_fake(listener, state) }
+        seen = try { start_story(addr, blocks, other, starts)? } catch { _ => ["failed"] }
+        state.with { n => n.quit = true }
+        // Wakes `accept`, should the fake wait there.
+        try { std.sys.Net.close_quiet(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => () }
+        std.tasks.Task.join_ok(move fake)
     }
     seen
 }
 
 test "a start finds what it needs in bitcoind's files, or ends" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs, std.tasks.PoolTasks } {
-        let blocks = spending_chain(1310)
-        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
-        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
-        let listener = std.os.into_raw(move l)
-        let state = std.sync.Mutex.new(FakeNode { blocks: blocks.clone(), len: 1310, refusals: 0, given: 0, quit: false })
-        defer { let _ = std.sync.Mutex.into_inner(move state) }
-        let seen: Vec<str> = []
-        scope {
-            let fake = fork { run_fake(listener, state) }
-            seen = try { start_story(addr, blocks)? } catch { _ => ["failed"] }
-            state.with { n => n.quit = true }
-            // Wakes `accept`, should the fake wait there.
-            try { std.sys.Net.close_quiet(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => () }
-            std.tasks.Task.join_ok(move fake)
-        }
+        let other = spending_chain(290)
+        for i in 290u32..1200 { other.push(make_block(i, hash_in(other, i.to_u64() - 1), [make_coinbase(i + 5000, 50, 0x61)])) }
+        let seen = see_starts(spending_chain(1310), other, [("/right", false, 150, 150), ("/none", false, 150, 150), ("/damaged", false, 150, 150), ("/right", true, 1200, 150), ("/moved", true, 1200, 150)])?
         assert seen.len() == 5
-        assert seen[0] == "true 1310 1210"
-        assert seen[1] == "false 150 150"
-        assert seen[2] == "false 150 150"
-        assert seen[3] == "true 1310 1210"
-        assert seen[4] == "true 1310 1210"
+        assert seen[0] == "true 1310 1210 true"
+        assert seen[1] == "false 150 150 false"
+        assert seen[2] == "false 150 150 true"
+        assert seen[3] == "true 1310 1210 true"
+        assert seen[4] == "true 1310 1210 true"
+    }
+}
+
+test "a start misses blocks that nothing spends from after a reorganization" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs, std.tasks.PoolTasks } {
+        let blocks: Vec<Vec<u8>> = []
+        let other: Vec<Vec<u8>> = []
+        for i in 0u32..160 {
+            let prev: [u8; 32] = if i == 0 { [0; 32] } else { hash_in(blocks, i.to_u64() - 1) }
+            let prev_other: [u8; 32] = if i == 0 { [0; 32] } else { hash_in(other, i.to_u64() - 1) }
+            blocks.push(make_block(i, prev, [make_coinbase(i, 50, 0x61)]))
+            other.push(make_block(i, prev_other, [make_coinbase(if i < 148 { i } else { i + 5000 }, 50, 0x61)]))
+        }
+        let seen = see_starts(blocks, other, [("/right", true, 150, 140), ("/moved", true, 150, 140), ("/none", true, 150, 140)])?
+        assert seen.len() == 3
+        assert seen[0] == "true 160 140 true"
+        assert seen[1] == "true 160 140 true"
+        assert seen[2] == "false 160 140 false"
     }
 }
