@@ -110,6 +110,44 @@ test "answers about the chain" {
     }
 }
 
+test "a coinbase that is in two blocks is proven for both" {
+    let twice = make_coinbase(7, 50, 0x62)
+    let first = make_coinbase(0, 50, 0x61)
+    let spend = make_tx([Coin { id: sha256d(first), vout: 0 }], [(50, 0x63)])
+    let zero: [u8; 32] = [0; 32]
+    let b0 = make_block(0, zero, [first.clone()])
+    let b1 = make_block(1, sha256d(b0[0..80]), [twice.clone()])
+    let b2 = make_block(2, sha256d(b1[0..80]), [twice.clone(), spend.clone()])
+    let id = "\"${name_of(sha256d(twice))}\""
+    let m = "blockchain.transaction.get_merkle"
+    // In one segment, and in one for each block.
+    for apart in [false, true] {
+        provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
+            let st = open_store("/ix", no_node())?
+            defer st.close()
+            if apart {
+                for b in [b0.clone(), b1.clone(), b2.clone()] { add(mut st, b)? }
+            } else {
+                let batch = Batch.new(0)
+                for b in [b0.clone(), b1.clone(), b2.clone()] { batch.push(b) }
+                st.append(batch)?
+            }
+            assert st.ix.segments.len() == if apart { 3 } else { 1 }
+            let live = std.sync.Mutex.new(Live.new(st.cat)?)
+            defer { let _ = std.sync.Mutex.into_inner(move live) }
+            let w = test_worker(st)
+            defer w.close()
+            let c = Conn.new(0, 0, true)
+            assert call(mut c, mut w, live, m, "$id,1") == "{\"block_height\":1,\"merkle\":[],\"pos\":0}"
+            assert call(mut c, mut w, live, m, "$id,2") == "{\"block_height\":2,\"merkle\":[\"${name_of(sha256d(spend))}\"],\"pos\":0}"
+            assert call(mut c, mut w, live, m, "\"${name_of(sha256d(spend))}\",2") == "{\"block_height\":2,\"merkle\":[\"${name_of(sha256d(twice))}\"],\"pos\":1}"
+            for h in ["0", "3", "4294967298", "18446744073709551615"] {
+                assert call(mut c, mut w, live, m, "$id,$h").contains("invalid confirmation height provided")
+            }
+        }
+    }
+}
+
 test "lines, arrays and nonsense" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let chain = small_chain()

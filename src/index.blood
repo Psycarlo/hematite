@@ -309,6 +309,17 @@ pub fn Index.find_tx(ix: Index, id: [u8; 32]) -> Option<u32> {
     .None
 }
 
+/// Transaction `id` of the block at `height`. Two early coinbases are in two blocks each, and
+/// `find_tx` only finds the newer ones.
+pub fn Index.find_tx_at(ix: Index, id: [u8; 32], height: u64) -> Option<u32> {
+    if height >= ix.height_count().to_u64() { return .None }
+    let b = ix.block(height.to_u32())
+    for tx in b.first_tx..b.first_tx + b.txs {
+        if ix.txid(tx) == id { return .Some(tx) }
+    }
+    .None
+}
+
 /// The height of the block holding transaction number `tx`, which the segment file `raw` has.
 fn height_in(raw: [u8], l: Layout, tx: u32) -> u32 {
     let lo: u32 = 0
