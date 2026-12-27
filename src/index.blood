@@ -244,8 +244,19 @@ fn Index.block_bytes(ix: Index, b: BlockRow) -> Vec<u8> needs { std.sys.Fs } fai
 
 /// Bytes `from..to` of a block file. `good` has to be true for what comes from bitcoind's files.
 fn Index.bytes_at(ix: Index, file: u32, from: u64, to: u64, good: ([u8]) -> bool) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
-    if file & NODE_BIT == 0 { return ix.file_bytes(file)[from..to].to_vec() }
-    ix.node.with { r => r.fetch(file ^ NODE_BIT, from, to, good)? }
+    let out = std.bytes.Bytes.new()
+    ix.read_bytes(file, from, to, mut out, good)?
+    out.into_vec()
+}
+
+/// Makes `out` what `bytes_at` gives.
+fn Index.read_bytes(ix: Index, file: u32, from: u64, to: u64, mut out: std.bytes.Bytes, good: ([u8]) -> bool) needs { std.sys.Fs } fails { Gone } {
+    if file & NODE_BIT == 0 {
+        out.clear()
+        out.push_bytes(ix.file_bytes(file)[from..to])
+        return
+    }
+    ix.node.with { r => r.fetch(file ^ NODE_BIT, from, to, mut out, good)? }
 }
 
 /// The bytes of one of the index's own block files.
@@ -380,7 +391,16 @@ const RUN_BYTES: u64 = 262144
 /// Transactions that are read at once: each is close behind the one before it in the same file.
 struct TxRun { file: u32, from: u64, to: u64, places: Vec<TxPlace> }
 
-fn TxRun.new(p: TxPlace) -> TxRun { TxRun { file: p.file, from: p.from, to: p.to, places: [p] } }
+fn TxRun.new() -> TxRun { TxRun { file: 0, from: 0, to: 0, places: [] } }
+
+/// Makes it a run of one transaction.
+fn TxRun.start(mut r: TxRun, p: TxPlace) {
+    r.file = p.file
+    r.from = p.from
+    r.to = p.to
+    r.places.clear()
+    r.places.push(p)
+}
 
 /// Adds a transaction, unless it is not close enough.
 fn TxRun.add(mut r: TxRun, p: TxPlace) -> bool {
@@ -401,8 +421,9 @@ fn TxRun.is_right(r: TxRun, raw: [u8]) -> bool {
     true
 }
 
-pub fn Index.run_bytes(ix: Index, r: TxRun) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
-    ix.bytes_at(r.file, r.from, r.to) { raw => r.is_right(raw) }?
+/// Makes `out` the bytes that the run needs.
+fn Index.read_run(ix: Index, r: TxRun, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Gone } {
+    ix.read_bytes(r.file, r.from, r.to, mut out) { raw => r.is_right(raw) }?
 }
 
 /// The raw bytes of a transaction that a reorganization took out of the chain.

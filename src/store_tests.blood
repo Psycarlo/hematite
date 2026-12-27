@@ -210,6 +210,42 @@ test "a whole chain in one batch" {
     }
 }
 
+/// The transactions with the numbers `txs`, each as the API shows it.
+priv fn shown(ix: Index, txs: Vec<u32>) -> Vec<str> needs { std.sys.Fs } fails { Truncated, Gone } {
+    let all: Vec<str> = []
+    for v in ix.tx_views(txs)? {
+        let out = std.bytes.Bytes.new()
+        ix.push_tx(mut out, v, .Regtest)
+        all.push(out.into_str_lossy())
+    }
+    all
+}
+
+test "transactions look the same whatever they are shown with" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let c = small_chain()
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        for i in 0..4 { add(mut st, c.blocks[i])? }
+        // Alone, whatever a transaction spends is read.
+        let alone: Vec<str> = []
+        for i in 0u32..8 { alone.push(shown(st.ix, [i])?[0].clone()) }
+        assert alone[5].contains("\"value\":30") && alone[5].contains("\"value\":50")
+        // Every choice of the eight, forwards and backwards.
+        for choice in 1u32..256 {
+            let txs: Vec<u32> = []
+            for i in 0u32..8 { if choice >> i & 1 == 1 { txs.push(i) } }
+            let back: Vec<u32> = []
+            for i in 0..txs.len() { back.push(txs[txs.len() - 1 - i]) }
+            for page in [txs, back] {
+                let got = shown(st.ix, page)?
+                assert got.len() == page.len()
+                for i in 0..page.len() { assert got[i] == alone[page[i].to_u64()] }
+            }
+        }
+    }
+}
+
 test "a reorganization takes blocks out and keeps their transactions" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()

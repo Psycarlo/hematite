@@ -364,6 +364,8 @@ fn same_tx(spends: [SpendRow], i: u64) -> u64 {
 }
 
 fn SpentShare.read(mut s: SpentShare, spends: [SpendRow], tables: Vec<TableView>, files: Vec<FileView>, mut node: NodeReader) needs { std.sys.Fs } fails { Gone } {
+    let run = TxRun.new()
+    let raw = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < spends.len {
         let p = tx_place(tables, (spends[i].key >> 32).to_u32())
@@ -372,12 +374,12 @@ fn SpentShare.read(mut s: SpentShare, spends: [SpendRow], tables: Vec<TableView>
             i = next
             continue
         }
-        let run = TxRun.new(p)
+        run.start(p)
         let k = same_tx(spends, i)
         while k < spends.len && run.add(tx_place(tables, (spends[k].key >> 32).to_u32())) { k = same_tx(spends, k) }
-        let raw = node.fetch(p.file ^ NODE_BIT, run.from, run.to) { raw => run.is_right(raw) }?
+        node.fetch(p.file ^ NODE_BIT, run.from, run.to, mut raw) { raw => run.is_right(raw) }?
         for n in 0..run.places.len() {
-            let .Some(next) = s.note(spends, i, run.cut(raw, n)) else { return }
+            let .Some(next) = s.note(spends, i, run.cut(raw.view_of(), n)) else { return }
             i = next
         }
     }

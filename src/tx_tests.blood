@@ -68,3 +68,40 @@ test "outputs found one after the other" {
         assert output_at(raw, tx.outputs.len().to_u32()) is .None
     }
 }
+
+/// The txid that `take_tx` finds, when it takes all of `raw`.
+priv fn parsed_txid(raw: [u8]) -> Option<[u8; 32]> {
+    let at: u64 = 0
+    try {
+        let tx = take_tx(raw, mut at)?
+        if at == raw.len { .Some(tx.txid(raw)) } else { .None }
+    } catch { Truncated { .. } => .None }
+}
+
+priv fn quick_txid(raw: [u8]) -> Option<[u8; 32]> {
+    try { Option<[u8; 32]>.Some(txid_of(raw)?) } catch { Truncated { .. } => .None }
+}
+
+test "the txid is the same without parsing" {
+    for text in [GENESIS_TX, BIP143_TX] {
+        let raw = bytes_of(text)
+        assert quick_txid(raw) is .Some(_)
+        assert quick_txid(raw) == parsed_txid(raw)
+        for n in 0..raw.len() { assert quick_txid(raw[0..n]) is .None }
+        // Whatever a byte is changed to, both take the transaction or neither does.
+        let taken: u64 = 0
+        for i in 0..raw.len() {
+            let old = raw[i]
+            for new in [0u8, 1, 2, old ^ 1, old ^ 0x80, 0xfc, 0xfd, 0xfe, 0xff] {
+                raw[i] = new
+                let id = quick_txid(raw)
+                assert id == parsed_txid(raw)
+                if id is .Some(_) { taken = taken + 1 }
+            }
+            raw[i] = old
+        }
+        assert taken > raw.len() && taken < raw.len() * 9
+        raw.push(0)
+        assert quick_txid(raw) is .None && parsed_txid(raw) is .None
+    }
+}
