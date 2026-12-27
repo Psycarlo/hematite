@@ -1,0 +1,45 @@
+namespace hematite
+
+/// How many parts there are of each segment, and how many bytes they have together.
+priv fn parts_text(ix: Index, most: u64) -> str {
+    let parts = ix.hot_parts(most)
+    let bytes: u64 = 0
+    for p in parts { bytes = bytes + p.to - p.from }
+    "${parts.len()} $bytes"
+}
+
+test "what is read at the start is in the files, and is not too much" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let blocks = spending_chain(240)
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        read_parts("/ix", st.ix.hot_parts(WARM_KEYS))
+        assert parts_text(st.ix, WARM_KEYS) == "0 0"
+        add_some(mut st, blocks, 0, 200, 200, .None)?
+        add_some(mut st, blocks, 200, 240, 40, .None)?
+        assert st.ix.segments.len() == 2
+
+        // Without room for keys it is the heights and the fences.
+        let small: u64 = 0
+        let keys: Vec<u64> = []
+        for i in 0..2 {
+            let l = st.ix.segments[i].layout
+            small = small + l.txs_at - l.firsts_at
+            for t in [l.spends, l.tx_index, l.scripts] { small = small + t.end() - t.fence_at }
+            keys.push(l.tx_index.fence_at - l.tx_index.at)
+            keys.push(l.scripts.fence_at - l.scripts.at)
+        }
+        assert parts_text(st.ix, 0) == "8 $small"
+        // The newest segment comes first, and what doesn't fit ends it.
+        assert parts_text(st.ix, keys[2] - 1) == "8 $small"
+        assert parts_text(st.ix, keys[2]) == "8 ${small + keys[2]}"
+        assert parts_text(st.ix, keys[2] + keys[3] + keys[0] - 1) == "8 ${small + keys[2] + keys[3]}"
+        assert parts_text(st.ix, WARM_KEYS) == "8 ${small + keys[0] + keys[1] + keys[2] + keys[3]}"
+
+        let parts = st.ix.hot_parts(WARM_KEYS)
+        for p in parts { read_part(segment_path("/ix", p.id), p.from, p.to)? }
+        // A merge deletes files that are still to be read.
+        std.sys.Fs.remove(segment_path("/ix", parts[0].id))?
+        read_parts("/ix", parts)
+    }
+}
