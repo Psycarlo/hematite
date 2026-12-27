@@ -232,7 +232,9 @@ pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_di
     let files: Option<NodeFiles> = .None
     if blocks_dir is .Some(dir) {
         let end = if count > REORG_BLOCKS { count - REORG_BLOCKS } else { 0 }
-        if common + MANY_BLOCKS < end { files = look_for_blocks(dir, r.hash_at(end - 1)?, common, end) }
+        // After a reorganization that is less than `common`.
+        let low = st.ix.height_count()
+        if low + MANY_BLOCKS < end { files = look_for_blocks(dir, r.hash_at(end - 1)?, low, end) }
     }
     loop {
         let from = st.ix.height_count()
@@ -315,8 +317,10 @@ pub fn mend(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) needs { std.s
         }
         return
     }
-    // Before bitcoind has all blocks there is no point in looking for them.
-    if r.block_count()? + 1 < st.ix.height_count() { return }
+    // Before bitcoind has all blocks there is no point in looking for them, nor before
+    // `catch_up` has taken out the ones that a reorganization replaced.
+    let n = st.ix.height_count()
+    if n == 0 || r.block_count()? + 1 < n || r.hash_at(n - 1)? != st.ix.block(n - 1).hash { return }
     std.sys.Stdio.eprintln("some blocks are not where they were in bitcoind's files: looking for them")
     live.with { l => l.lost = 0 }
     let found = st.find_referred()
