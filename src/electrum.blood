@@ -514,8 +514,8 @@ fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worke
         let id = c.hash()?
         let height = c.number(1, "height")?
         let .Some(tx) = w.ix.find_tx(id) else { fail trouble("tx not found or is unconfirmed") }
-        if w.ix.height_of(tx).to_u64() != height { fail wrong_params("invalid confirmation height provided") }
-        w.ix.push_merkle_proof(mut out, tx)
+        let here: Option<u32> = if w.ix.height_of(tx).to_u64() == height { .Some(tx) } else { w.ix.find_tx_at(id, height) }
+        w.ix.push_merkle_proof(mut out, here ?? fail wrong_params("invalid confirmation height provided"))
     } else if m == "blockchain.transaction.id_from_pos" {
         w.ix.push_tx_at(mut out, c)?
     } else if m == "blockchain.headers.subscribe" {
