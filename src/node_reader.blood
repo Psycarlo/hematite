@@ -50,12 +50,25 @@ pub fn NodeReader.reset(mut r: NodeReader) needs { std.sys.Fs } {
     r.turn = 0
 }
 
+/// Where bitcoind's folder is.
+fn NodeReader.folder(r: NodeReader) -> str fails { std.sys.IoError } {
+    r.dir.path.clone() ?? fail std.sys.IoError { kind: .NotFound, path: "blk*.dat" }
+}
+
+/// What the files are XORed with.
+fn NodeReader.find_mask(mut r: NodeReader) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = r.folder()?
+    let mask = read_mask(dir)? ?? fail std.sys.IoError { kind: .Invalid, path: "$dir/xor.dat" }
+    r.mask = .Some(mask)
+    mask
+}
+
 /// Where in `files` the file with this number is, which is opened when it has to be.
-fn NodeReader.file(mut r: NodeReader, dir: str, number: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+fn NodeReader.file(mut r: NodeReader, number: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     for i in 0..r.files.len() {
         if r.files[i].number == number { return i }
     }
-    let new = NodeFile { number: number, fd: std.sys.Fs.open(node_file_path(dir, number), .Read)? }
+    let new = NodeFile { number: number, fd: std.sys.Fs.open(node_file_path(r.folder()?, number), .Read)? }
     if r.files.len() < max_u64(r.dir.open, 1) {
         r.files.push(move new)
         return r.files.len() - 1
@@ -67,24 +80,28 @@ fn NodeReader.file(mut r: NodeReader, dir: str, number: u32) -> u64 needs { std.
     i
 }
 
-/// Bytes `from..to` of file `number`, as they were before the XOR.
-pub fn NodeReader.read(mut r: NodeReader, number: u32, from: u64, to: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(dir) = r.dir.path.clone() else { fail std.sys.IoError { kind: .NotFound, path: "blk*.dat" } }
-    let mask = r.mask ?? (read_mask(dir)? ?? fail std.sys.IoError { kind: .Invalid, path: "$dir/xor.dat" })
-    r.mask = .Some(mask)
-    let i = r.file(dir, number)?
-    let out = std.sys.Fs.read_exact_at(r.files[i].fd, from, to - from)?
-    unmask_here(mut out, mask, from)
-    out
+/// Makes `out` bytes `from..to` of file `number`, as they were before the XOR.
+fn NodeReader.read(mut r: NodeReader, number: u32, from: u64, to: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mask = r.mask ?? r.find_mask()?
+    let i = r.file(number)?
+    out.clear()
+    while out.len() < to - from {
+        let at = from + out.len()
+        if std.sys.Fs.read_at(r.files[i].fd, at, to - at, mut out)? == 0 {
+            fail std.sys.IoError { kind: .Invalid, path: node_file_path(r.folder()?, number) }
+        }
+    }
+    unmask_here(mut out.slice_mut(0, to - from), mask, from)
 }
 
-/// Bytes `from..to` of file `number`, for which `good` has to be true.
-pub fn NodeReader.fetch(mut r: NodeReader, number: u32, from: u64, to: u64, good: ([u8]) -> bool) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
+/// Makes `out` bytes `from..to` of file `number`, for which `good` has to be true.
+pub fn NodeReader.fetch(mut r: NodeReader, number: u32, from: u64, to: u64, mut out: std.bytes.Bytes, good: ([u8]) -> bool) needs { std.sys.Fs } fails { Gone } {
     for _ in 0..2 {
-        let got = try { Option<Vec<u8>>.Some(r.read(number, from, to)?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None }
-        if got is .Some(raw) {
-            if good(raw) { return raw }
-        }
+        let read = try {
+            r.read(number, from, to, mut out)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if read && good(out.view_of()) { return }
         // What is open may have been replaced.
         r.reset()
     }
@@ -98,9 +115,5 @@ fn is_block(raw: [u8], b: BlockRow) -> bool {
 
 /// Whether `raw` is the transaction `id`, and nothing more.
 fn is_tx(raw: [u8], id: [u8; 32]) -> bool {
-    try {
-        let at: u64 = 0
-        let tx = take_tx(raw, mut at)?
-        at == raw.len && tx.txid(raw) == id
-    } catch { Truncated { .. } => false }
+    try { txid_of(raw)? == id } catch { Truncated { .. } => false }
 }

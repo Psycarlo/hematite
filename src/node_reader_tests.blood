@@ -340,6 +340,24 @@ test "a damaged block in bitcoind's files is not given out" {
     }
 }
 
+test "what is behind the end of a file that got shorter is not given out" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let blocks = spending_chain(60)
+        put_blocks("/n", blocks, 25, TEST_MASK)?
+        let st = open_store("/ix", some_node("/n"))?
+        defer st.close()
+        add_some(mut st, blocks, 0, 60, 60, .Some("/n"))?
+        assert right_ones(st.ix, blocks) == (60, 118)
+        // The second file ends behind block 39, and then in the middle of it.
+        let some = blocks[0..40].to_vec()
+        put_blocks("/n", some, 25, TEST_MASK)?
+        assert right_ones(st.ix, blocks) == (50, 98)
+        some[39] = blocks[39][0..blocks[39].len() - 1].to_vec()
+        put_blocks("/n", some, 25, TEST_MASK)?
+        assert right_ones(st.ix, blocks) == (49, 97)
+    }
+}
+
 test "of a block that is in bitcoind's files twice the undamaged one is taken" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let blocks = spending_chain(150)

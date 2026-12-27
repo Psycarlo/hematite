@@ -218,35 +218,53 @@ fn sort_wants(mut wants: Vec<Want>) {
     wants.sort_unstable_by { a, b => if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal } }
 }
 
-/// The transactions of `wants[i]` and the ones after it, as far as one read gets them.
-fn Index.run_of(ix: Index, wants: Vec<Want>, i: u64) -> TxRun {
-    let run = TxRun.new(ix.place(wants[i].tx()))
+/// Makes `run` the transactions of `wants[i]`, which is at `first`, and of the ones after it, as
+/// far as one read gets them. Gives the place of the one that comes next.
+fn Index.fill_run(ix: Index, mut run: TxRun, wants: Vec<Want>, i: u64, first: TxPlace) -> Option<TxPlace> {
+    run.start(first)
     for k in i + 1..wants.len() {
-        if wants[k].tx() != wants[k - 1].tx() && !run.add(ix.place(wants[k].tx())) { break }
+        if wants[k].tx() == wants[k - 1].tx() { continue }
+        let p = ix.place(wants[k].tx())
+        if !run.add(p) { return .Some(p) }
     }
-    run
+    .None
+}
+
+/// The first of `wants`, which are sorted, that is for transaction `tx`.
+fn find_want(wants: Vec<Want>, tx: u32) -> Option<Want> {
+    let lo: u64 = 0
+    let hi = wants.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if wants[mid].tx() < tx { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < wants.len() && wants[lo].tx() == tx { .Some(wants[lo]) } else { .None }
 }
 
 fn held_output(raw: [u8], o: TxOut) -> Prevout { Prevout { value: o.value, script: cut(raw, o.script).to_vec() } }
 
-/// The transactions with the numbers `txs`, in the same order. Whatever they need is read once, in
-/// the order in which the files have it.
+/// The transactions with the numbers `txs`, which are all different, in the same order. Whatever
+/// they need is read once, in the order in which the files have it, and not at all when it is in
+/// one of them.
 pub fn Index.tx_views(ix: Index, txs: Vec<u32>) -> Vec<TxView> needs { std.sys.Fs } fails { Truncated, Gone } {
-    let wants: Vec<Want> = Vec.with_capacity(txs.len())
+    let own: Vec<Want> = Vec.with_capacity(txs.len())
     let raws: Vec<Vec<u8>> = Vec.with_capacity(txs.len())
     for i in 0..txs.len() {
-        wants.push(Want { key: spend_key(txs[i], 0), view: i, input: 0 })
+        own.push(Want { key: spend_key(txs[i], 0), view: i, input: 0 })
         raws.push([])
     }
-    sort_wants(mut wants)
+    sort_wants(mut own)
+    let run = TxRun.new()
+    let got = std.bytes.Bytes.new()
+    let next: Option<TxPlace> = .None
     let i: u64 = 0
-    while i < wants.len() {
-        let run = ix.run_of(wants, i)
-        let got = ix.run_bytes(run)?
+    while i < own.len() {
+        next = ix.fill_run(mut run, own, i, next ?? ix.place(own[i].tx()))
+        ix.read_run(run, mut got)?
         for n in 0..run.places.len() {
-            let tx = wants[i].tx()
-            while i < wants.len() && wants[i].tx() == tx {
-                raws[wants[i].view] = run.cut(got, n).to_vec()
+            let tx = own[i].tx()
+            while i < own.len() && own[i].tx() == tx {
+                raws[own[i].view] = run.cut(got.view_of(), n).to_vec()
                 i = i + 1
             }
         }
@@ -260,22 +278,31 @@ pub fn Index.tx_views(ix: Index, txs: Vec<u32>) -> Vec<TxView> needs { std.sys.F
         let tx = txs[views.len()]
         views.push(TxView { id: ix.txid(tx), raw: raw, tx: t, prevouts: prevouts, height: .Some(ix.height_of(tx)) })
     }
-    wants.clear()
+    let wants: Vec<Want> = []
     for v in 0..views.len() {
         for k in 0..views[v].tx.inputs.len() {
             let input = views[v].tx.inputs[k]
             if input.is_null(views[v].raw) { continue }
             let .Some(tx) = ix.find_tx(input.prev_txid(views[v].raw)) else { continue }
-            wants.push(Want { key: spend_key(tx, input.prev_vout(views[v].raw)), view: v, input: k })
+            let vout = input.prev_vout(views[v].raw)
+            let .Some(w) = find_want(own, tx) else {
+                wants.push(Want { key: spend_key(tx, vout), view: v, input: k })
+                continue
+            }
+            if vout.to_u64() < views[w.view].tx.outputs.len() {
+                let o = held_output(views[w.view].raw, views[w.view].tx.outputs[vout.to_u64()])
+                views[v].prevouts[k] = .Some(move o)
+            }
         }
     }
     sort_wants(mut wants)
+    next = .None
     i = 0
     while i < wants.len() {
-        let run = ix.run_of(wants, i)
-        let got = ix.run_bytes(run)?
+        next = ix.fill_run(mut run, wants, i, next ?? ix.place(wants[i].tx()))
+        ix.read_run(run, mut got)?
         for n in 0..run.places.len() {
-            let raw = run.cut(got, n)
+            let raw = run.cut(got.view_of(), n)
             let walk = walk_outputs(raw)?
             let tx = wants[i].tx()
             while i < wants.len() && wants[i].tx() == tx {

@@ -91,23 +91,43 @@ pub fn Tx.weight(tx: Tx) -> u64 {
 }
 
 pub fn Tx.txid(tx: Tx, raw: [u8]) -> [u8; 32] {
-    let from = tx.whole.off.to_u64()
-    let to = from + tx.whole.len.to_u64()
-    if !tx.segwit { return sha256d(raw[from..to]) }
+    let whole = cut(raw, tx.whole)
+    if tx.segwit { hash_segwit(whole, cut(raw, tx.body)) } else { sha256d(whole) }
+}
+
+/// The txid of the transaction `whole`, which has witnesses. `body` is its inputs and outputs.
+fn hash_segwit(whole: [u8], body: [u8]) -> [u8; 32] {
     let h = std.crypto.Sha256.new()
-    h.update(raw[from..from + 4])
-    h.update(cut(raw, tx.body))
-    h.update(raw[to - 4..to])
+    h.update(whole[0..4])
+    h.update(body)
+    h.update(whole[whole.len - 4..whole.len])
     let once = h.finish()
     std.crypto.sha256(once)
 }
 
-/// The 32-byte id of the transaction this input spends.
-pub fn TxIn.prev_txid(i: TxIn, raw: [u8]) -> [u8; 32] {
-    let id: [u8; 32] = [0; 32]
-    for k in 0..32 { id[k] = raw[i.prev_at + k] }
-    id
+/// The txid of `raw`, which has to be one transaction and nothing more. Takes the same bytes as
+/// `take_tx`, and allocates nothing.
+pub fn txid_of(raw: [u8]) -> [u8; 32] fails { Truncated } {
+    let segwit = is_segwit(raw)
+    let body_from: u64 = if segwit { 6 } else { 4 }
+    let at = body_from
+    let n_in = skip_inputs(raw, mut at)?
+    let n_out = take_size(raw, mut at)?
+    for _ in 0..n_out { skip_output(raw, mut at)? }
+    let body_to = at
+    if segwit {
+        for _ in 0..n_in {
+            let items = take_size(raw, mut at)?
+            for _ in 0..items { skip_sized(raw, mut at)? }
+        }
+    }
+    let _ = take_u32(raw, mut at)?
+    if at != raw.len { fail Truncated { at: at } }
+    if segwit { hash_segwit(raw, raw[body_from..body_to]) } else { sha256d(raw) }
 }
+
+/// The 32-byte id of the transaction this input spends.
+pub fn TxIn.prev_txid(i: TxIn, raw: [u8]) -> [u8; 32] { load32(raw, i.prev_at) }
 
 pub fn TxIn.prev_vout(i: TxIn, raw: [u8]) -> u32 { std.bytes.load_u32_le(raw, i.prev_at + 32) }
 
@@ -186,15 +206,34 @@ pub fn difficulty(bits: u32) -> f64 {
 @derive(Copy)
 struct OutputWalk { at: u64, next: u64, count: u64 }
 
-fn walk_outputs(raw: [u8]) -> OutputWalk fails { Truncated } {
-    let at: u64 = if raw.len > 6 && raw[4] == 0 && raw[5] == 1 { 6 } else { 4 }
-    let n_in = take_size(raw, mut at)?
-    for _ in 0..n_in {
+/// Whether the serialized transaction `raw` has witnesses.
+fn is_segwit(raw: [u8]) -> bool { raw.len >= 6 && raw[4] == 0 && raw[5] == 1 }
+
+/// Moves `at` past bytes that have their length before them.
+fn skip_sized(raw: [u8], mut at: u64) fails { Truncated } {
+    let len = take_size(raw, mut at)?
+    let _ = take_span(raw, mut at, len)?
+}
+
+/// Moves `at` past the inputs and their count, and gives the count.
+fn skip_inputs(raw: [u8], mut at: u64) -> u64 fails { Truncated } {
+    let count = take_size(raw, mut at)?
+    for _ in 0..count {
         let _ = take_span(raw, mut at, 36)?
-        let len = take_size(raw, mut at)?
-        let _ = take_span(raw, mut at, len)?
+        skip_sized(raw, mut at)?
         let _ = take_span(raw, mut at, 4)?
     }
+    count
+}
+
+fn skip_output(raw: [u8], mut at: u64) fails { Truncated } {
+    let _ = take_span(raw, mut at, 8)?
+    skip_sized(raw, mut at)?
+}
+
+fn walk_outputs(raw: [u8]) -> OutputWalk fails { Truncated } {
+    let at: u64 = if is_segwit(raw) { 6 } else { 4 }
+    let _ = skip_inputs(raw, mut at)?
     let count = take_size(raw, mut at)?
     OutputWalk { at: at, next: 0, count: count }
 }
@@ -204,11 +243,7 @@ fn OutputWalk.output(mut w: OutputWalk, raw: [u8], vout: u32) -> Option<TxOut> f
     let n = vout.to_u64()
     if n < w.next || n >= w.count { return .None }
     let at = w.at
-    for _ in w.next..n {
-        let _ = take_span(raw, mut at, 8)?
-        let len = take_size(raw, mut at)?
-        let _ = take_span(raw, mut at, len)?
-    }
+    for _ in w.next..n { skip_output(raw, mut at)? }
     let value = take_u64(raw, mut at)?
     let len = take_size(raw, mut at)?
     let script = take_span(raw, mut at, len)?
