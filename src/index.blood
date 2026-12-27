@@ -165,6 +165,8 @@ pub fn Index.follow(mut ix: Index, cat: Catalog) -> bool needs { std.sys.Fs } {
     }
     close_segments(move segments)
     close_files(move files)
+    // bitcoind may have deleted some of its files, which take up space for as long as they are open.
+    ix.node.with { r => r.reset() }
     ix.version = cat.version
     true
 }
@@ -237,7 +239,7 @@ pub fn Index.header(ix: Index, height: u32) -> [u8] {
 pub fn Index.raw_block(ix: Index, height: u32) -> Vec<u8> needs { std.sys.Fs } fails { Gone } { ix.block_bytes(ix.block(height))? }
 
 fn Index.block_bytes(ix: Index, b: BlockRow) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
-    ix.bytes_at(b.file, b.at, b.at + b.size.to_u64()) { raw => is_block(raw, b.hash) }?
+    ix.bytes_at(b.file, b.at, b.at + b.size.to_u64()) { raw => is_block(raw, b) }?
 }
 
 /// Bytes `from..to` of a block file. `good` has to be true for what comes from bitcoind's files.

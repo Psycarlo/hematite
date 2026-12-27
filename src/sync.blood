@@ -16,6 +16,8 @@ pub struct Live {
     lost: u64,
     /// When `mend` may look through bitcoind's files again.
     mend_at: u64,
+    /// Whether every block was in them when it last did.
+    complete: Option<bool>,
 }
 
 /// Notes that something was not in bitcoind's files where the index with this version says it is.
@@ -23,6 +25,9 @@ pub fn Live.lose(mut l: Live, version: u64) { l.lost = max_u64(l.lost, version) 
 
 /// Whether something is missing from bitcoind's files as far as is known.
 pub fn Live.is_lost(l: Live) -> bool { l.lost > 0 && l.lost >= l.cat.version }
+
+/// Whether looking through bitcoind's files didn't bring back what is missing from them.
+pub fn Live.is_hopeless(l: Live) -> bool { l.complete == .Some(false) || (l.is_lost() && l.mend_at > 0) }
 
 /// The fee rate in sat/vB that gets a transaction confirmed within `target` blocks.
 @derive(Copy)
@@ -46,7 +51,7 @@ const FETCH_TXS: u64 = 250
 const OUT_OF_RANGE: i64 = -8
 
 pub fn Live.new(cat: Catalog) -> Live needs { std.sys.Random } fails { std.sys.IoError } {
-    Live { cat: cat.clone_of(), pool: Mempool.new()?, walks: Walks.new()?, fees: [], fees_at: 0, relay_fee: 1.0, lost: 0, mend_at: 0 }
+    Live { cat: cat.clone_of(), pool: Mempool.new()?, walks: Walks.new()?, fees: [], fees_at: 0, relay_fee: 1.0, lost: 0, mend_at: 0, complete: .None }
 }
 
 fn bad_answer() -> RpcError { RpcError.Down { message: "bitcoind's answer has an unexpected form" } }
@@ -135,6 +140,7 @@ fn publish(mut st: Store, live: std.sync.Mutex<Live>, from_tx: u32) needs { std.
         l.pool.touched.join(st.touched)
     }
     st.touched = Touched.new()
+    st.ix.node.with { r => r.reset() }
     st.sweep()
 }
 
@@ -286,13 +292,24 @@ pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_di
 /// How long to wait before looking through bitcoind's files again when that didn't help.
 const MEND_PAUSE_NS: u64 = 600000000000
 
+const DAMAGED: str = "the blocks are where they should be in bitcoind's files, but something there can't be read or is damaged, and requests for it fail"
+
 /// When something was not in bitcoind's files where the index says it is, finds out where its
 /// blocks are now, and corrects the index. That is the case after bitcoind synced from nothing
 /// again, or when its folder is a copy of another node's.
 pub fn mend(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { RpcError, std.sys.IoError, Corrupt } {
     let now = std.sys.Clock.now()
-    let (due, whole) = live.with { l => (l.is_lost() && now >= l.mend_at, l.cat.version == st.cat.version) }
+    let (due, whole, complete) = live.with { l => (l.is_lost() && now >= l.mend_at, l.cat.version == st.cat.version, l.complete == .Some(true)) }
     if !due { return }
+    // Every block was there, and the files are still the same.
+    if complete && st.looks_right() {
+        std.sys.Stdio.eprintln(DAMAGED)
+        live.with { l =>
+            l.lost = 0
+            l.mend_at = now + MEND_PAUSE_NS
+        }
+        return
+    }
     // Before bitcoind has all blocks there is no point in looking for them.
     if r.block_count()? + 1 < st.ix.height_count() { return }
     std.sys.Stdio.eprintln("some blocks are not where they were in bitcoind's files: looking for them")
@@ -306,12 +323,13 @@ pub fn mend(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) needs { std.s
     }
     let all = st.agrees(found)
     if all {
-        std.sys.Stdio.eprintln("found all of them")
+        std.sys.Stdio.eprintln(if changed { "found all of them" } else { DAMAGED })
     } else {
         std.sys.Stdio.eprintln("some blocks are not in bitcoind's files, and requests for them fail (see --blocks-dir)")
     }
     let then = std.sys.Clock.now()
     live.with { l =>
+        l.complete = .Some(all)
         if !all { l.lose(l.cat.version) }
         if !all || !changed { l.mend_at = then + MEND_PAUSE_NS }
     }

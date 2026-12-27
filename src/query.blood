@@ -305,6 +305,11 @@ fn Mempool.tx_view(m: Mempool, id: Id) -> Option<TxView> fails { Truncated } {
     .Some(TxView { id: id.raw, raw: raw, tx: t, prevouts: prevouts, height: .None })
 }
 
+fn Mempool.raw_tx(m: Mempool, id: Id) -> Option<Vec<u8>> {
+    let .Some(e) = m.txs.get_view(id) else { return .None }
+    .Some(e.tx.raw.clone())
+}
+
 /// The transaction `id`: from the chain, the mempool, or a block that was reorganized away.
 pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<TxView> needs { std.sys.Fs } fails { Stale, Truncated, Gone } {
     if ix.find_tx(id) is .Some(tx) { return .Some(ix.tx_view(tx)?) }
@@ -328,6 +333,17 @@ pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<
         prevouts.push(move found)
     }
     .Some(TxView { id: id, raw: raw, tx: t, prevouts: prevouts, height: .None })
+}
+
+/// The raw bytes of the transaction `id`, from wherever `find_view` has it.
+pub fn find_raw(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Stale, Gone } {
+    if ix.find_tx(id) is .Some(tx) { return .Some(ix.raw_tx(tx)?) }
+    let pooled = live.with { l =>
+        l.expect(ix)?
+        l.pool.raw_tx(Id { raw: id })
+    }
+    if pooled is .Some(_) { return pooled }
+    ix.orphaned_tx(id)
 }
 
 pub fn Index.push_status(ix: Index, mut out: std.bytes.Bytes, height: Option<u32>) {

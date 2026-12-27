@@ -44,7 +44,7 @@ pub fn NodeReader.close(move r: NodeReader) needs { std.sys.Fs } {
 }
 
 /// Forgets everything about the files.
-fn NodeReader.reset(mut r: NodeReader) needs { std.sys.Fs } {
+pub fn NodeReader.reset(mut r: NodeReader) needs { std.sys.Fs } {
     close_node_files(std.mem.replace(mut r.files, []))
     r.mask = .None
     r.turn = 0
@@ -91,8 +91,10 @@ pub fn NodeReader.fetch(mut r: NodeReader, number: u32, from: u64, to: u64, good
     fail Gone {}
 }
 
-/// Whether `raw` is the block with this hash. Its transactions were checked when it was indexed.
-fn is_block(raw: [u8], hash: [u8; 32]) -> bool { raw.len > HEADER_LEN && sha256d(raw[0..HEADER_LEN]) == hash }
+/// Whether `raw` is the block of this row.
+fn is_block(raw: [u8], b: BlockRow) -> bool {
+    raw.len == b.size.to_u64() && block_sum(raw) == b.sum && sha256d(raw[0..HEADER_LEN]) == b.hash
+}
 
 /// Whether `raw` is the transaction `id`, and nothing more.
 fn is_tx(raw: [u8], id: [u8; 32]) -> bool {

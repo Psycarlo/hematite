@@ -508,8 +508,8 @@ fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worke
     } else if m == "blockchain.transaction.get" {
         let id = c.hash()?
         if c.flag(1, "non-bool verbose value")? { fail trouble("verbose transactions are currently unsupported") }
-        let .Some(v) = find_view(w.ix, live, id)? else { fail trouble("missing transaction") }
-        push_quoted_hex(mut out, v.raw)
+        let .Some(raw) = find_raw(w.ix, live, id)? else { fail trouble("missing transaction") }
+        push_quoted_hex(mut out, raw)
     } else if m == "blockchain.transaction.get_merkle" {
         let id = c.hash()?
         let height = c.number(1, "height")?
