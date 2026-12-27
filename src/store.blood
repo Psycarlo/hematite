@@ -321,7 +321,30 @@ pub fn Store.looks_right(st: Store) -> bool needs { std.sys.Fs } {
 /// Looks through bitcoind's files for all the blocks that the index has no copy of.
 pub fn Store.find_referred(st: Store) -> NodeFiles needs { std.sys.Fs, std.tasks.Tasks } {
     let .Some(dir) = st.node.path.clone() else { return NodeFiles.none() }
-    st.find_rows(dir, 0, st.ix.segments.len()) { row => row.file & NODE_BIT != 0 }
+    let found = st.find_rows(dir, 0, st.ix.segments.len()) { row => row.file & NODE_BIT != 0 }
+    if found.twins.len() > 0 { st.pick_whole(mut found) }
+    found
+}
+
+/// Whether the block of `row` is at `place` in bitcoind's files, undamaged.
+fn Store.is_whole(st: Store, row: BlockRow, place: Place) -> bool needs { std.sys.Fs } {
+    try {
+        st.ix.bytes_at(place.file, place.at, place.at + row.size.to_u64()) { raw => is_block(raw, row) }?
+        true
+    } catch { Gone {} => false }
+}
+
+/// Replaces the damaged ones of the blocks that bitcoind's files have more than once.
+fn Store.pick_whole(st: Store, mut found: NodeFiles) needs { std.sys.Fs } {
+    let heights: Map<u64, u32> = Map.new()
+    for i in 0..found.spots.len() { heights.insert(hash_key(found.spots[i].hash), found.from + i.to_u32()) }
+    for t in found.twins.clone() {
+        let .Some(height) = heights.lookup(hash_key(t.hash)) else { continue }
+        let row = st.ix.block(height)
+        if row.hash != t.hash || row.size != t.size || row.file & NODE_BIT == 0 { continue }
+        if found.has_block(height, row) && st.is_whole(row, found.place(height)) { continue }
+        if st.is_whole(row, t.place()) { found.spots[(height - found.from).to_u64()] = t }
+    }
 }
 
 /// Whether `found` has every block that the index has no copy of, where the index says it is.

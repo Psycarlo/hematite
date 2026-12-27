@@ -208,6 +208,7 @@ fn ParsedShare.read(mut p: ParsedShare, batch: Batch, share: BlockShare, file: O
             size: b.size,
             at: place.at,
             weight: weight.to_u32(),
+            sum: block_sum(raw[b.at..end]),
         }, cut(raw, header))
     }
     p.block_keys.sort_unstable_by { a, b => KeyRow.order(a, b) }

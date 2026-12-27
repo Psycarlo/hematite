@@ -5,7 +5,7 @@
 //
 //   header        64 bytes: magic, first height, blocks, first tx number, txs, spends, history
 //                 rows, scripts, file length
-//   blocks       144 bytes each, by height: hash, header, where the raw block is
+//   blocks       144 bytes each, by height: hash, header, where the raw block is, checksum
 //   first txs      4 bytes each, by height: the number of the block's first transaction
 //   txs           36 bytes each, by tx number: txid, where the tx starts in its block
 //   tx index      12 bytes each: first 8 bytes of the txid -> tx number
@@ -150,7 +150,13 @@ pub struct BlockRow {
     size: u32,
     at: u64,
     weight: u32,
+    /// The `block_sum` of the raw block.
+    sum: u32,
 }
+
+/// Tells a raw block from one with other bytes behind the same header. It guards against damage,
+/// not against someone who makes up a block.
+pub fn block_sum(raw: [u8]) -> u32 { (std.hash.xxh64(raw, 0) & 0xffffffff).to_u32() }
 
 pub fn push_block_row(mut out: std.bytes.Bytes, b: BlockRow, header: [u8]) {
     out.push_bytes(b.hash)
@@ -161,7 +167,7 @@ pub fn push_block_row(mut out: std.bytes.Bytes, b: BlockRow, header: [u8]) {
     out.push_u32_le(b.size)
     out.push_u64_le(b.at)
     out.push_u32_le(b.weight)
-    out.push_u32_le(0)
+    out.push_u32_le(b.sum)
 }
 
 pub fn load32(raw: [u8], at: u64) -> [u8; 32] {
@@ -181,6 +187,7 @@ pub fn load_block_row(raw: [u8], at: u64) -> BlockRow {
         size: std.bytes.load_u32_le(raw, at + 124),
         at: std.bytes.load_u64_le(raw, at + 128),
         weight: std.bytes.load_u32_le(raw, at + 136),
+        sum: std.bytes.load_u32_le(raw, at + 140),
     }
 }
 

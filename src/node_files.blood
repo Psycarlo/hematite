@@ -14,11 +14,14 @@ namespace hematite
 @derive(Copy)
 struct Spot { hash: [u8; 32], prev: [u8; 32], at: u64, file: u32, size: u32 }
 
-/// bitcoind's files, and where in them the blocks from height `from` on are.
-pub struct NodeFiles { dir: str, mask: u64, from: u32, spots: Vec<Spot> }
+pub fn Spot.place(s: Spot) -> Place { Place { file: s.file | NODE_BIT, at: s.at } }
+
+/// bitcoind's files, and where in them the blocks from height `from` on are. `twins` has every
+/// place of the blocks that are there more than once.
+pub struct NodeFiles { dir: str, mask: u64, from: u32, spots: Vec<Spot>, twins: Vec<Spot> }
 
 /// No blocks at all.
-pub fn NodeFiles.none() -> NodeFiles { NodeFiles { dir: "", mask: 0, from: 0, spots: [] } }
+pub fn NodeFiles.none() -> NodeFiles { NodeFiles { dir: "", mask: 0, from: 0, spots: [], twins: [] } }
 
 /// What comes before a block: the network, and the size.
 const SPOT_HEAD: u64 = 8
@@ -132,7 +135,7 @@ fn scan_file(dir: str, file: u32, mask: u64) -> Vec<Spot> needs { std.sys.Fs } {
 /// height `end - 1` is `tip`. The newest files come first, so that few are read when few blocks
 /// are missing. When a block is not there, only the ones above it are found.
 pub fn find_blocks(dir: str, tip: [u8; 32], from: u32, end: u32) -> NodeFiles needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let out = NodeFiles { dir: dir.clone(), mask: 0, from: end, spots: [] }
+    let out = NodeFiles { dir: dir.clone(), mask: 0, from: end, spots: [], twins: [] }
     let .Some(mask) = read_mask(dir)? else { return out }
     out.mask = mask
     let files: Vec<u32> = []
@@ -151,7 +154,15 @@ pub fn find_blocks(dir: str, tip: [u8; 32], from: u32, end: u32) -> NodeFiles ne
         }
         let found = std.tasks.par_map_dynamic(some, 1) { file => scan_file(dir, file, mask) }
         for spots in found {
-            for s in spots { known.insert(hash_key(s.hash), s) }
+            for s in spots {
+                if known.lookup(hash_key(s.hash)) is .Some(other) {
+                    if other.hash == s.hash {
+                        out.twins.push(other)
+                        out.twins.push(s)
+                    }
+                }
+                known.insert(hash_key(s.hash), s)
+            }
         }
         while out.from > from {
             let .Some(s) = known.lookup(hash_key(want)) else { break }
@@ -172,8 +183,7 @@ pub fn NodeFiles.has(f: NodeFiles, height: u32) -> bool {
 
 /// Where the block at `height` is, which the files have.
 pub fn NodeFiles.place(f: NodeFiles, height: u32) -> Place {
-    let s = f.spots[(height - f.from).to_u64()]
-    Place { file: s.file | NODE_BIT, at: s.at }
+    f.spots[(height - f.from).to_u64()].place()
 }
 
 /// Whether the block at `height` is this one, and the files have it.

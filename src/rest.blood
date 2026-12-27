@@ -405,12 +405,14 @@ fn Worker.get_tx(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<R
         w.ix.push_merkle_proof(mut out, t)
         return .Some(json_reply(out, ttl))
     }
-    let v = find_view(w.ix, live, id)? ?? fail not_there("Transaction not found")
-    if what == "raw" { return .Some(raw_reply(v.raw, ttl)) }
-    if what == "hex" { return .Some(text_reply(200, hex_text(v.raw), .Some(ttl))) }
-    if what == "outspends" {
-        let all: Vec<OutPoint> = Vec.with_capacity(v.tx.outputs.len())
-        for i in 0..v.tx.outputs.len() { all.push(OutPoint { id: id, vout: i.to_u32() }) }
+    if what == "raw" || what == "hex" || what == "outspends" {
+        let raw = find_raw(w.ix, live, id)? ?? fail not_there("Transaction not found")
+        if what == "raw" { return .Some(raw_reply(raw, ttl)) }
+        if what == "hex" { return .Some(text_reply(200, hex_text(raw), .Some(ttl))) }
+        let at: u64 = 0
+        let t = take_tx(raw, mut at)?
+        let all: Vec<OutPoint> = Vec.with_capacity(t.outputs.len())
+        for i in 0..t.outputs.len() { all.push(OutPoint { id: id, vout: i.to_u32() }) }
         let spends = find_spends(w.ix, live, all)?
         out.push_byte('[')
         for i in 0..spends.len() {
@@ -420,6 +422,7 @@ fn Worker.get_tx(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<R
         out.push_byte(']')
         return .Some(json_reply(out, TTL_SHORT))
     }
+    let v = find_view(w.ix, live, id)? ?? fail not_there("Transaction not found")
     w.ix.push_tx(mut out, v, w.site.net)
     .Some(json_reply(out, ttl))
 }

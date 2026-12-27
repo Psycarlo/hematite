@@ -79,6 +79,20 @@ fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_di
     }
 }
 
+/// Goes on with `follow_chain` until everything is up to date for the first time. False when blocks
+/// that the index has no copy of are missing from bitcoind's files.
+fn start_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    if !st.looks_right() { live.with { l => l.lose(l.cat.version) } }
+    while !follow_chain(mut st, mut r, live, blocks_dir, mut shown)? {
+        // Another round would end like this one.
+        if live.with({ l => l.is_hopeless() }) { return false }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    // What is still lost now was looked for, unless bitcoind had less blocks just before.
+    if live.with({ l => l.is_lost() }) { follow_chain(mut st, mut r, live, blocks_dir, mut shown)? }
+    !live.with { l => l.is_lost() || l.is_hopeless() }
+}
+
 /// How long to leave bitcoind alone after a round of `follow_chain` that took `took`, in
 /// nanoseconds. It gets most of its time for itself when its mempool is long, but a round that took
 /// long for another reason, such as a bitcoind that didn't answer, doesn't put off the next one.
@@ -163,7 +177,6 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
         if o.blocks_dir is .None {
             fail BadOption.Wrong { message: "the index needs bitcoind's block files: start it without --jsonrpc-import, or delete the index folder to build it again" }
         }
-        if !st.looks_right() { live.with { l => l.lose(l.cat.version) } }
     }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(MAX_JOBS)
     defer { std.sync.Channel.close_drain(move jobs) { move j => { let _ = drop_job(move j) } } }
@@ -176,10 +189,7 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
     defer { std.sync.Channel.close_drain(move bell) { move _b => () } }
     let shown = ""
-    while !follow_chain(mut st, mut r, live, o.blocks_dir, mut shown)? { std.sys.Clock.sleep(std.time.seconds(1)) }
-    // What is still lost now was looked for, unless bitcoind had less blocks just before.
-    if live.with({ l => l.is_lost() }) { follow_chain(mut st, mut r, live, o.blocks_dir, mut shown)? }
-    if live.with({ l => l.is_lost() }) {
+    if !start_up(mut st, mut r, live, o.blocks_dir, mut shown)? {
         fail BadOption.Wrong { message: "blocks of the index are not in the files in ${o.blocks_dir ?? ""} (see --blocks-dir), or can't be read there" }
     }
     let (most, talks) = conns_per_thread(files, o.threads)
