@@ -1,17 +1,24 @@
-// Joins neighbouring segments into one. Rows keep their bytes; only the block rows change, when
-// small block files are joined too.
+// Joins neighbouring segments into one, on all cores. Rows keep their bytes; only the block rows
+// change, when small block files are joined too, and the script rows, which say where a script's
+// history starts.
+//
+// Where everything goes is known before anything is written, except in the last table. So threads
+// write different places of the file at the same time.
 namespace hematite
 
-/// Output bytes on their way to a file.
-struct Sink { buf: std.bytes.Bytes, written: u64 }
+/// Where a block file's bytes went when files were joined.
+@derive(Copy)
+pub struct Moved { from: u32, to: u32, base: u64 }
+
+/// Bytes on their way to one place in a file.
+struct Sink { at: u64, buf: std.bytes.Bytes }
 
 const SINK_BYTES: u64 = 1048576
 
-fn Sink.len(s: Sink) -> u64 { s.written + s.buf.len() }
+fn Sink.new(at: u64) -> Sink { Sink { at: at, buf: std.bytes.Bytes.new() } }
 
 fn Sink.flush(mut s: Sink, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_all(fd, s.buf.view_of())?
-    s.written = s.written + s.buf.len()
+    s.at = s.at + std.sys.Fs.write_at(fd, s.at, s.buf.view_of())?
     s.buf.clear()
 }
 
@@ -21,76 +28,267 @@ fn Sink.put(mut s: Sink, fd: std.os.Fd, data: [u8]) needs { std.sys.Fs } fails {
         if s.buf.len() >= SINK_BYTES { s.flush(fd)? }
     } else {
         s.flush(fd)?
-        std.sys.Fs.write_all(fd, data)?
-        s.written = s.written + data.len
+        s.at = s.at + std.sys.Fs.write_at(fd, s.at, data)?
     }
 }
 
-fn Sink.pad_to(mut s: Sink, end: u64) {
-    while s.len() < end { s.buf.push_byte(0) }
+/// Fails when one of several writes did.
+fn all_written(move results: Vec<Option<std.sys.IoError>>) fails { std.sys.IoError } {
+    while results.len() > 0 {
+        if (results.pop() ?? .None) is .Some(e) { fail e }
+    }
 }
 
-/// Where a block file's bytes went when files were joined.
+/// Bytes `from..to` of table file `part` that go to byte `at` of the merged one.
 @derive(Copy)
-pub struct Moved { from: u32, to: u32, base: u64 }
+struct Copied { part: u64, from: u64, to: u64, at: u64 }
 
-/// One sorted table across the merged segments: `at[i]..end[i]` are the bytes left in segment i.
-struct Runs { at: Vec<u64>, end: Vec<u64> }
+const COPY_BYTES: u64 = 4194304
 
-/// Merges sorted rows by their leading u64, or by the leading two when `wide`. Equal keys keep
-/// the order of the segments, which is the order of the chain.
-fn merge_runs(parts: [Segment], move runs: Runs, stride: u64, wide: bool, fd: std.os.Fd, mut out: Sink) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let n = parts.len
-    let heads: Vec<u64> = []
-    let seconds: Vec<u64> = []
-    for i in 0..n {
-        let live = runs.at[i] < runs.end[i]
-        let raw = parts[i].table.view_of()
-        heads.push(if live { std.bytes.load_u64_le(raw, runs.at[i]) } else { 0 })
-        seconds.push(if live && wide { std.bytes.load_u64_le(raw, runs.at[i] + 8) } else { 0 })
-    }
-    loop {
-        let best = n
-        for i in 0..n {
-            if runs.at[i] >= runs.end[i] { continue }
-            if best == n || heads[i] < heads[best] || (heads[i] == heads[best] && seconds[i] < seconds[best]) { best = i }
-        }
-        if best == n { break }
-        let raw = parts[best].table.view_of()
-        let at = runs.at[best]
-        out.buf.push_bytes(raw[at..at + stride])
-        if out.buf.len() >= SINK_BYTES { out.flush(fd)? }
-        at = at + stride
-        runs.at[best] = at
-        if at < runs.end[best] {
-            heads[best] = std.bytes.load_u64_le(raw, at)
-            if wide { seconds[best] = std.bytes.load_u64_le(raw, at + 8) }
+/// Copies the transaction rows, which only follow each other.
+fn copy_txs(parts: Vec<TableView>, l: Layout, fd: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let jobs: Vec<Copied> = []
+    let at = l.txs_at
+    for i in 0..parts.len() {
+        let from = parts[i].layout.txs_at
+        let end = from + parts[i].layout.txs.to_u64() * TX_ROW
+        while from < end {
+            let to = min_u64(from + COPY_BYTES, end)
+            jobs.push(Copied { part: i, from: from, to: to, at: at })
+            at = at + to - from
+            from = to
         }
     }
+    all_written(std.tasks.par_map_dynamic(jobs, 1) { j =>
+        try {
+            let _ = std.sys.Fs.write_at(fd, j.at, parts[j.part].raw[j.from..j.to])?
+            .None
+        } catch { std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind: kind, path: path }) }
+    })?
 }
 
-fn merged_layout(parts: [Segment]) -> Layout {
+// Merging sorted tables
+//
+// The rows of each table are cut at the same keys, and a piece is what all tables have between
+// two of these. One thread merges one piece.
+
+/// About how many rows a piece has.
+const PIECE_ROWS: u64 = 65536
+
+/// One in so many fence keys is a sample to choose the cuts from.
+const SAMPLE_FENCES: u64 = 32
+
+/// The pieces of the merged table: piece n has the rows `at[n * parts + i]..at[(n + 1) * parts + i]`
+/// of table i.
+struct Cuts { parts: u64, at: Vec<u64> }
+
+fn Cuts.pieces(c: Cuts) -> u64 { c.at.len() / c.parts - 1 }
+
+fn Cuts.from(c: Cuts, piece: u64, part: u64) -> u64 { c.at[piece * c.parts + part] }
+
+/// How many rows come before a piece.
+fn Cuts.before(c: Cuts, piece: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.parts { n = n + c.from(piece, i) }
+    n
+}
+
+fn cut_tables(parts: Vec<TableView>, tables: Vec<Table>) -> Cuts needs { std.tasks.Tasks } {
+    let samples: Vec<u64> = []
+    let at = SAMPLE_FENCES / 2
+    for i in 0..tables.len() {
+        let n = fence_len(tables[i].count)
+        while at < n {
+            samples.push(std.bytes.load_u64_le(parts[i].raw, tables[i].fence_at + at * FENCE_KEY))
+            at = at + SAMPLE_FENCES
+        }
+        at = at - n
+    }
+    samples.sort_u64()
+    let each = PIECE_ROWS / (SAMPLE_FENCES * FENCE_ROWS)
+    let keys: Vec<u64> = []
+    let i = each
+    while i < samples.len() {
+        keys.push(samples[i])
+        i = i + each
+    }
+    let found = std.tasks.par_map(keys) { key =>
+        let row: Vec<u64> = Vec.with_capacity(tables.len())
+        for i in 0..tables.len() { row.push(tables[i].bound(parts[i].raw, key)) }
+        row
+    }
+    let out = Cuts { parts: tables.len(), at: [] }
+    for _ in 0..tables.len() { out.at.push(0) }
+    for row in found { out.at.append_copy(row) }
+    for i in 0..tables.len() { out.at.push(tables[i].count) }
+    out
+}
+
+fn numbers(from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(to - from)
+    for i in from..to { out.push(i) }
+    out
+}
+
+/// What is left of one piece while it is merged: the next row of every table, and its key.
+struct Heads { at: Vec<u64>, end: Vec<u64>, key: Vec<u64> }
+
+fn Heads.new(parts: Vec<TableView>, tables: Vec<Table>, cuts: Cuts, piece: u64) -> Heads {
+    let h = Heads { at: [], end: [], key: [] }
+    for i in 0..tables.len() {
+        h.at.push(cuts.from(piece, i))
+        h.end.push(cuts.from(piece + 1, i))
+        h.key.push(0)
+        if h.at[i] < h.end[i] { h.key[i] = std.bytes.load_u64_le(parts[i].raw, tables[i].row(h.at[i])) }
+    }
+    h
+}
+
+/// The table that has the next row: of equal keys, the ones in older segments come first. `None`
+/// when nothing is left.
+fn Heads.first(h: Heads) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least: u64 = 0
+    for i in 0..h.at.len() {
+        if h.at[i] == h.end[i] { continue }
+        if best is .None || h.key[i] < least {
+            best = .Some(i)
+            least = h.key[i]
+        }
+    }
+    best
+}
+
+fn Heads.advance(mut h: Heads, parts: Vec<TableView>, tables: Vec<Table>, i: u64) {
+    h.at[i] = h.at[i] + 1
+    if h.at[i] < h.end[i] { h.key[i] = std.bytes.load_u64_le(parts[i].raw, tables[i].row(h.at[i])) }
+}
+
+/// A merged piece: the fence keys in it, and why it couldn't be written.
+struct Piece { fence: std.bytes.Bytes, failed: Option<std.sys.IoError> }
+
+/// Merges one table of all parts to where `to` says. Rows with equal keys stay in the order of
+/// the segments, which is the order of the chain.
+fn merge_tables(parts: Vec<TableView>, tables: Vec<Table>, to: Table, fd: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cuts = cut_tables(parts, tables)
+    let done = std.tasks.par_map_dynamic(numbers(0, cuts.pieces()), 1) { n =>
+        let first = cuts.before(n)
+        let rows = cuts.before(n + 1) - first
+        let out = std.bytes.Bytes.with_capacity(rows * to.stride)
+        let fence = std.bytes.Bytes.new()
+        let heads = Heads.new(parts, tables, cuts, n)
+        for row in first..first + rows {
+            let .Some(i) = heads.first() else { break }
+            if row % FENCE_ROWS == 0 { fence.push_u64_le(heads.key[i]) }
+            let at = tables[i].row(heads.at[i])
+            out.push_bytes(parts[i].raw[at..at + to.stride])
+            heads.advance(parts, tables, i)
+        }
+        let failed = try {
+            let _ = std.sys.Fs.write_at(fd, to.row(first), out.view_of())?
+            Option<std.sys.IoError>.None
+        } catch { std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind: kind, path: path }) }
+        Piece { fence: move fence, failed: failed }
+    }
+    let fence = Sink.new(to.fence_at)
+    for p in done {
+        if p.failed is .Some(e) { fail e.clone() }
+        fence.put(fd, p.fence.view_of())?
+    }
+    fence.flush(fd)?
+}
+
+/// Merges the history of one piece of the scripts, and returns the script rows.
+fn merge_scripts(parts: Vec<TableView>, tables: Vec<Table>, cuts: Cuts, piece: u64, rows_at: u64, fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first: u64 = 0
+    for i in 0..parts.len() { first = first + parts[i].layout.script_start(parts[i].raw, cuts.from(piece, i)) }
+    let scripts = std.bytes.Bytes.new()
+    let rows = Sink.new(rows_at + first * HISTORY_ROW)
+    let heads = Heads.new(parts, tables, cuts, piece)
+    while heads.first() is .Some(k) {
+        // The smallest script hash; the first half alone is hardly ever equal in two scripts.
+        let hi = heads.key[k]
+        let lo = std.bytes.load_u64_le(parts[k].raw, tables[k].row(heads.at[k]) + 8)
+        for i in k + 1..parts.len() {
+            if heads.at[i] == heads.end[i] || heads.key[i] != hi { continue }
+            lo = min_u64(lo, std.bytes.load_u64_le(parts[i].raw, tables[i].row(heads.at[i]) + 8))
+        }
+        push_script_row(mut scripts, ScriptRow { hi: hi, lo: lo, first: first.to_u32() })
+        for i in k..parts.len() {
+            if heads.at[i] == heads.end[i] || heads.key[i] != hi { continue }
+            if std.bytes.load_u64_le(parts[i].raw, tables[i].row(heads.at[i]) + 8) != lo { continue }
+            let l = parts[i].layout
+            let from = l.script_start(parts[i].raw, heads.at[i])
+            let to = l.script_start(parts[i].raw, heads.at[i] + 1)
+            rows.put(fd, parts[i].raw[l.rows_at + from * HISTORY_ROW..l.rows_at + to * HISTORY_ROW])?
+            first = first + to - from
+            heads.advance(parts, tables, i)
+        }
+    }
+    rows.flush(fd)?
+    scripts
+}
+
+/// Merges the history rows and the scripts, and returns how many scripts there are. `l` is right
+/// up to where the scripts start.
+fn merge_history(parts: Vec<TableView>, l: Layout, fd: std.os.Fd) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tables: Vec<Table> = []
+    for i in 0..parts.len() { tables.push(parts[i].layout.scripts) }
+    let cuts = cut_tables(parts, tables)
+    let fence = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let out = Sink.new(l.scripts.at)
+    // Script rows wait in memory for the ones before them, so only some pieces are done at once.
+    let some = std.tasks.Tasks.width() * 4
+    let n: u64 = 0
+    while n < cuts.pieces() {
+        let end = min_u64(n + some, cuts.pieces())
+        let done = std.tasks.par_map_dynamic(numbers(n, end), 1) { p =>
+            try { (merge_scripts(parts, tables, cuts, p, l.rows_at, fd)?, Option<std.sys.IoError>.None) } catch {
+                std.sys.IoError { kind, path } => (std.bytes.Bytes.new(), .Some(std.sys.IoError { kind: kind, path: path })),
+            }
+        }
+        for (rows, failed) in done {
+            if failed is .Some(e) { fail e.clone() }
+            let more = rows.len() / SCRIPT_ROW
+            let i = (FENCE_ROWS - count % FENCE_ROWS) % FENCE_ROWS
+            while i < more {
+                fence.push_u64_le(std.bytes.load_u64_le(rows.view_of(), i * SCRIPT_ROW))
+                i = i + FENCE_ROWS
+            }
+            out.put(fd, rows.view_of())?
+            count = count + more
+        }
+        n = end
+    }
+    // The fence starts at a multiple of 8.
+    while out.at + out.buf.len() < l.with_scripts(count).scripts.fence_at { out.buf.push_byte(0) }
+    out.put(fd, fence.view_of())?
+    out.flush(fd)?
+    count
+}
+
+fn merged_layout(parts: Vec<TableView>) -> Layout {
     let blocks: u32 = 0
     let txs: u32 = 0
     let spends: u64 = 0
     let rows: u64 = 0
-    for i in 0..parts.len {
+    for i in 0..parts.len() {
         let l = parts[i].layout
         blocks = blocks + l.blocks
         txs = txs + l.txs
-        spends = spends + l.spends
+        spends = spends + l.spends.count
         rows = rows + l.rows
     }
-    Layout.new(parts[0].layout.from, blocks, parts[0].layout.first_tx, txs, spends, rows)
+    Layout.new(parts[0].layout.from, blocks, parts[0].layout.first_tx, txs, spends, rows, 0)
 }
 
 /// Writes the table of the segment that replaces `parts` to `fd`.
-pub fn write_merged(parts: [Segment], moved: Vec<Moved>, fd: std.os.Fd) -> Layout needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_merged(parts: Vec<TableView>, moved: Vec<Moved>, fd: std.os.Fd) -> Layout needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let l = merged_layout(parts)
-    let out = Sink { buf: std.bytes.Bytes.with_capacity(SINK_BYTES + 256), written: 0 }
-    l.push_header(mut out.buf)
-    for i in 0..parts.len {
-        let raw = parts[i].table.view_of()
+    let blocks = std.bytes.Bytes.with_capacity(l.txs_at - l.blocks_at)
+    for i in 0..parts.len() {
+        let raw = parts[i].raw
         for b in 0..parts[i].layout.blocks {
             let at = parts[i].layout.blocks_at + b.to_u64() * BLOCK_ROW
             let row = load_block_row(raw, at)
@@ -101,50 +299,41 @@ pub fn write_merged(parts: [Segment], moved: Vec<Moved>, fd: std.os.Fd) -> Layou
                     break
                 }
             }
-            push_block_row(mut out.buf, row, raw[at + 32..at + 32 + HEADER_LEN])
-            if out.buf.len() >= SINK_BYTES { out.flush(fd)? }
+            push_block_row(mut blocks, row, raw[at + 32..at + 32 + HEADER_LEN])
         }
     }
-    for i in 0..parts.len {
+    for i in 0..parts.len() {
         let p = parts[i].layout
-        out.put(fd, parts[i].table.view_of()[p.txids_at..p.txids_at + p.txs.to_u64() * TXID_ROW])?
+        blocks.push_bytes(parts[i].raw[p.firsts_at..p.firsts_at + p.blocks.to_u64() * FIRST_ROW])
     }
-    for i in 0..parts.len {
+    blocks.resize(l.txs_at - l.blocks_at, 0)
+    let _ = std.sys.Fs.write_at(fd, l.blocks_at, blocks.view_of())?
+    copy_txs(parts, l, fd)?
+    let tables: Vec<Table> = []
+    for i in 0..parts.len() { tables.push(parts[i].layout.tx_index) }
+    merge_tables(parts, tables, l.tx_index, fd)?
+
+    let keys: Vec<Vec<KeyRow>> = []
+    for i in 0..parts.len() {
         let p = parts[i].layout
-        out.put(fd, parts[i].table.view_of()[p.offsets_at..p.offsets_at + p.txs.to_u64() * OFFSET_ROW])?
+        let some: Vec<KeyRow> = Vec.with_capacity(p.blocks.to_u64())
+        for b in 0..p.blocks {
+            let at = p.block_index_at + b.to_u64() * KEY_ROW
+            some.push(KeyRow { key: std.bytes.load_u64_le(parts[i].raw, at), n: std.bytes.load_u32_le(parts[i].raw, at + 8) })
+        }
+        keys.push(move some)
     }
-    out.pad_to(l.tx_index_at)
-    let runs = Runs { at: [], end: [] }
-    for i in 0..parts.len {
-        let p = parts[i].layout
-        runs.at.push(p.tx_index_at)
-        runs.end.push(p.tx_index_at + p.txs.to_u64() * KEY_ROW)
-    }
-    merge_runs(parts, move runs, KEY_ROW, false, fd, mut out)?
-    out.pad_to(l.block_index_at)
-    let runs = Runs { at: [], end: [] }
-    for i in 0..parts.len {
-        let p = parts[i].layout
-        runs.at.push(p.block_index_at)
-        runs.end.push(p.block_index_at + p.blocks.to_u64() * KEY_ROW)
-    }
-    merge_runs(parts, move runs, KEY_ROW, false, fd, mut out)?
-    out.pad_to(l.spends_at)
-    let runs = Runs { at: [], end: [] }
-    for i in 0..parts.len {
-        let p = parts[i].layout
-        runs.at.push(p.spends_at)
-        runs.end.push(p.spends_at + p.spends * SPEND_ROW)
-    }
-    merge_runs(parts, move runs, SPEND_ROW, false, fd, mut out)?
-    let runs = Runs { at: [], end: [] }
-    for i in 0..parts.len {
-        let p = parts[i].layout
-        runs.at.push(p.rows_at)
-        runs.end.push(p.rows_at + p.rows * HISTORY_ROW)
-    }
-    merge_runs(parts, move runs, HISTORY_ROW, true, fd, mut out)?
-    out.flush(fd)?
+    blocks.clear()
+    push_keys(mut blocks, sort_runs(keys))
+    let _ = std.sys.Fs.write_at(fd, l.block_index_at, blocks.view_of())?
+
+    tables.clear()
+    for i in 0..parts.len() { tables.push(parts[i].layout.spends) }
+    merge_tables(parts, tables, l.spends, fd)?
+    l = l.with_scripts(merge_history(parts, l, fd)?)
+    let header = std.bytes.Bytes.with_capacity(SEGMENT_HEADER)
+    l.push_header(mut header)
+    let _ = std.sys.Fs.write_at(fd, 0, header.view_of())?
     l
 }
 

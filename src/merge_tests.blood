@@ -1,0 +1,186 @@
+// Indexes a chain with more rows than one piece of a merge has, in several ways that must agree.
+namespace hematite
+
+/// An output of the wide chain that nothing spent so far.
+@derive(Copy)
+struct WideCoin { coin: Coin, tx: u32, script: u32, value: u64 }
+
+/// What happened to a script: how many rows it has, and a sum over them in any order.
+@derive(Copy)
+struct Tally { rows: u64, sum: u64 }
+
+fn Tally.note(mut t: Tally, tx: u32, slot: u32, value: u64) {
+    let x = ((tx.to_u64() << 32) | slot.to_u64()) ^ value.wrapping_mul(0x9e3779b97f4a7c15)
+    t.rows = t.rows + 1
+    t.sum = t.sum.wrapping_add((x ^ (x >> 29)).wrapping_mul(0xbf58476d1ce4e5b9))
+}
+
+/// A chain of random transactions, with what the index has to say about it.
+struct Wide {
+    seed: u64,
+    prev: [u8; 32],
+    coins: Vec<WideCoin>,
+    scripts: Vec<Tally>,
+    ids: Vec<[u8; 32]>,
+    /// Outpoints, and the transaction that spends each.
+    spent: Vec<(u32, u32, u32)>,
+}
+
+/// How many different scripts there are.
+const WIDE_SCRIPTS: u32 = 90000
+
+fn Wide.new() -> Wide {
+    let w = Wide { seed: 88172645463325252, prev: [0; 32], coins: [], scripts: [], ids: [], spent: [] }
+    for _ in 0..WIDE_SCRIPTS { w.scripts.push(Tally { rows: 0, sum: 0 }) }
+    w
+}
+
+fn Wide.random(mut w: Wide, below: u64) -> u64 {
+    let x = w.seed
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    w.seed = x
+    x % below
+}
+
+fn wide_script(n: u32) -> [u8; 5] {
+    [0x51, (n & 0xff).to_u8(), ((n >> 8) & 0xff).to_u8(), ((n >> 16) & 0xff).to_u8(), 0]
+}
+
+/// A script of the wide chain: a few are in most blocks.
+fn Wide.script(mut w: Wide) -> u32 {
+    if w.random(8) == 0 { w.random(5).to_u32() } else { w.random(WIDE_SCRIPTS.to_u64()).to_u32() }
+}
+
+/// The next block: a coinbase, and `txs` transactions with one input and two outputs.
+fn Wide.block(mut w: Wide, txs: u64) -> Vec<u8> {
+    let raws: Vec<Vec<u8>> = []
+    for i in 0..txs + 1 {
+        let tx = w.ids.len().to_u32()
+        let out = std.bytes.Bytes.new()
+        out.push_u32_le(2)
+        push_size(mut out, 1)
+        if i == 0 || w.coins.len() == 0 {
+            for _ in 0..32 { out.push_byte(0) }
+            out.push_u32_le(0xffffffff)
+        } else {
+            let n = w.random(w.coins.len())
+            let c = w.coins[n]
+            w.coins[n] = w.coins[w.coins.len() - 1]
+            w.coins.truncate(w.coins.len() - 1)
+            out.push_bytes(c.coin.id)
+            out.push_u32_le(c.coin.vout)
+            w.scripts[c.script].note(tx, SPEND_BIT, c.value)
+            w.spent.push((c.tx, c.coin.vout, tx))
+        }
+        push_size(mut out, 4)
+        out.push_u32_le(tx)
+        out.push_u32_le(0xffffffff)
+        push_size(mut out, 2)
+        let made: Vec<(u32, u64)> = []
+        for vout in 0u32..2 {
+            let script = w.script()
+            let value = w.random(1000000)
+            out.push_u64_le(value)
+            push_size(mut out, 5)
+            out.push_bytes(wide_script(script))
+            w.scripts[script].note(tx, vout, value)
+            made.push((script, value))
+        }
+        out.push_u32_le(0)
+        let raw = out.into_vec()
+        let id = sha256d(raw)
+        w.ids.push(id)
+        for vout in 0u32..2 {
+            let (script, value) = made[vout]
+            w.coins.push(WideCoin { coin: Coin { id: id, vout: vout }, tx: tx, script: script, value: value })
+        }
+        raws.push(raw)
+    }
+    let block = make_block(w.ids.len().to_u32(), w.prev, raws)
+    w.prev = sha256d(block[0..80])
+    block
+}
+
+/// Every answer of the index is the one that the chain was made with.
+fn check_wide(ix: Index, w: Wide) {
+    assert ix.tx_count().to_u64() == w.ids.len()
+    let wrong: u64 = 0
+    for i in 0..w.ids.len() {
+        if (ix.find_tx(w.ids[i]) ?? 0xffffffff) != i.to_u32() { wrong = wrong + 1 }
+    }
+    assert wrong == 0
+    for (tx, vout, by) in w.spent {
+        let (a, b) = ix.spender(tx, vout) ?? (0, 9)
+        if a != by || b != 0 { wrong = wrong + 1 }
+    }
+    assert wrong == 0
+    for c in w.coins {
+        if ix.spender(c.tx, c.coin.vout) is .Some(_) { wrong = wrong + 1 }
+    }
+    assert wrong == 0
+    for n in 0u32..WIDE_SCRIPTS {
+        let t = Tally { rows: 0, sum: 0 }
+        let last: u64 = 0
+        for r in ix.history(std.crypto.sha256(wide_script(n)), 0) {
+            for i in r.from..r.to {
+                let row = ix.history_row(r.segment, i)
+                t.note(row.tx, row.slot, row.value)
+                let place = (row.tx.to_u64() << 32) | row.slot.to_u64()
+                if t.rows > 1 && place <= last { wrong = wrong + 1 }
+                last = place
+            }
+        }
+        if t.rows != w.scripts[n].rows || t.sum != w.scripts[n].sum { wrong = wrong + 1 }
+    }
+    assert wrong == 0
+}
+
+/// The table of the index's only segment, without the numbers of the block files.
+fn only_table(ix: Index) -> std.bytes.Bytes {
+    assert ix.segments.len() == 1
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ix.segments[0].table.view_of())
+    let l = ix.segments[0].layout
+    for b in 0..l.blocks { out.put_u32_le(l.blocks_at + b.to_u64() * BLOCK_ROW + 120, 0) }
+    out
+}
+
+test "a wide chain is the same built at once, and merged in any way" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let w = Wide.new()
+        let blocks: Vec<Vec<u8>> = []
+        // Blocks of all sizes, also without transactions.
+        for i in 0..12 { blocks.push(w.block(if i % 5 == 4 { 0 } else { 5000 + 1300 * i })) }
+        let batch = Batch.new(0)
+        for b in blocks { batch.push(b) }
+        let whole = open_store("/whole")?
+        defer whole.close()
+        whole.append(batch)?
+        check_wide(whole.ix, w)
+        let want = only_table(whole.ix)
+
+        let small = open_store("/small")?
+        defer small.close()
+        for b in blocks { add(mut small, b)? }
+        assert small.cat.segments.len() == 12
+        check_wide(small.ix, w)
+        // All at once.
+        small.merge_run(0, 12)?
+        assert std.bytes.eq(only_table(small.ix).view_of(), want.view_of())
+        check_wide(small.ix, w)
+
+        // Several times, a few at a time.
+        let steps = open_store("/steps")?
+        defer steps.close()
+        for b in blocks { add(mut steps, b)? }
+        steps.merge_run(3, 8)?
+        steps.merge_run(0, 2)?
+        assert steps.cat.segments.len() == 7
+        check_wide(steps.ix, w)
+        steps.merge_run(1, 7)?
+        steps.merge_run(0, 2)?
+        assert std.bytes.eq(only_table(steps.ix).view_of(), want.view_of())
+    }
+}

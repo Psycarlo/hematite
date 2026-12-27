@@ -244,7 +244,8 @@ fn Index.file_bytes(ix: Index, id: u32) -> [u8] {
 fn Segment.find_block(s: Segment, hash: [u8; 32]) -> Option<u32> {
     let raw = s.table.view_of()
     let key = hash_key(hash)
-    let i = hash_bound(raw, s.layout.block_index_at, s.layout.blocks.to_u64(), key)
+    // A page of 4096 bytes has 341 rows.
+    let i = hash_bound(raw, s.layout.block_index_at, s.layout.blocks.to_u64(), KEY_ROW, 256, key)
     while i < s.layout.blocks.to_u64() {
         let at = s.layout.block_index_at + i * KEY_ROW
         if std.bytes.load_u64_le(raw, at) != key { return .None }
@@ -266,17 +267,20 @@ pub fn Index.find_block(ix: Index, hash: [u8; 32]) -> Option<u32> {
     .None
 }
 
+/// Where the row of transaction number `tx` is.
+fn Layout.tx_row(l: Layout, tx: u32) -> u64 { l.txs_at + (tx - l.first_tx).to_u64() * TX_ROW }
+
 /// The number of the transaction `id` in the segment file `raw`; the later one when two share
 /// the id.
 pub fn find_tx_in(raw: [u8], l: Layout, id: [u8]) -> Option<u32> {
     let key = hash_key(id)
-    let i = hash_bound(raw, l.tx_index_at, l.txs.to_u64(), key)
+    let i = l.tx_index.hash_bound(raw, key)
     let found: Option<u32> = .None
-    while i < l.txs.to_u64() {
-        let at = l.tx_index_at + i * KEY_ROW
+    while i < l.tx_index.count {
+        let at = l.tx_index.row(i)
         if std.bytes.load_u64_le(raw, at) != key { break }
         let tx = std.bytes.load_u32_le(raw, at + 8)
-        let row = l.txids_at + (tx - l.first_tx).to_u64() * TXID_ROW
+        let row = l.tx_row(tx)
         if std.bytes.eq(raw[row..row + 32], id) { found = .Some(tx) }
         i = i + 1
     }
@@ -294,39 +298,38 @@ pub fn Index.find_tx(ix: Index, id: [u8; 32]) -> Option<u32> {
     .None
 }
 
-/// The height of the block holding transaction number `tx`.
-fn Segment.height_of(s: Segment, tx: u32) -> u32 {
-    let raw = s.table.view_of()
+/// The height of the block holding transaction number `tx`, which the segment file `raw` has.
+fn height_in(raw: [u8], l: Layout, tx: u32) -> u32 {
     let lo: u32 = 0
-    let hi = s.layout.blocks
+    let hi = l.blocks
     while lo + 1 < hi {
         let mid = (lo + hi) / 2
-        let first = std.bytes.load_u32_le(raw, s.layout.blocks_at + mid.to_u64() * BLOCK_ROW + 112)
-        if first <= tx { lo = mid } else { hi = mid }
+        if std.bytes.load_u32_le(raw, l.firsts_at + mid.to_u64() * FIRST_ROW) <= tx { lo = mid } else { hi = mid }
     }
-    s.layout.from + lo
+    l.from + lo
 }
 
 pub fn Index.height_of(ix: Index, tx: u32) -> u32 {
-    ix.segments[segment_of_tx(ix.segments, tx)].height_of(tx)
+    let s = segment_of_tx(ix.segments, tx)
+    height_in(ix.segments[s].table.view_of(), ix.segments[s].layout, tx)
 }
 
 pub fn Index.txid(ix: Index, tx: u32) -> [u8; 32] {
     let s = segment_of_tx(ix.segments, tx)
     let l = ix.segments[s].layout
-    load32(ix.segments[s].table.view_of(), l.txids_at + (tx - l.first_tx).to_u64() * TXID_ROW)
+    load32(ix.segments[s].table.view_of(), l.tx_row(tx))
 }
 
-/// Where transaction `tx` of segment `s` is: its block file, and the bytes in it.
-fn Segment.place(s: Segment, tx: u32) -> (u32, u64, u64) {
-    let raw = s.table.view_of()
-    let l = s.layout
-    let b = load_block_row(raw, s.block_at(s.height_of(tx)))
-    let at = l.offsets_at + (tx - l.first_tx).to_u64() * OFFSET_ROW
+/// Where a transaction of the segment file `raw` is: its block file, and the bytes in it.
+fn place_in(raw: [u8], l: Layout, tx: u32) -> (u32, u64, u64) {
+    let b = load_block_row(raw, l.blocks_at + (height_in(raw, l, tx) - l.from).to_u64() * BLOCK_ROW)
+    let at = l.tx_row(tx) + 32
     let from = std.bytes.load_u32_le(raw, at).to_u64()
-    let to = if tx + 1 < b.first_tx + b.txs { std.bytes.load_u32_le(raw, at + OFFSET_ROW).to_u64() } else { b.size.to_u64() }
+    let to = if tx + 1 < b.first_tx + b.txs { std.bytes.load_u32_le(raw, at + TX_ROW).to_u64() } else { b.size.to_u64() }
     (b.file, b.at + from, b.at + to)
 }
+
+fn Segment.place(s: Segment, tx: u32) -> (u32, u64, u64) { place_in(s.table.view_of(), s.layout, tx) }
 
 /// The raw bytes of transaction number `tx`.
 pub fn Index.raw_tx(ix: Index, tx: u32) -> [u8] {
@@ -364,7 +367,7 @@ pub fn Index.orphaned_txids(ix: Index, hash: [u8; 32]) -> Option<Vec<[u8; 32]>> 
         let b = load_block_row(raw, ix.orphans[i].block_at(h))
         let ids: Vec<[u8; 32]> = []
         for tx in b.first_tx..b.first_tx + b.txs {
-            ids.push(load32(raw, l.txids_at + (tx - l.first_tx).to_u64() * TXID_ROW))
+            ids.push(load32(raw, l.tx_row(tx)))
         }
         return .Some(ids)
     }
@@ -377,10 +380,10 @@ pub fn Index.spender(ix: Index, tx: u32, vout: u32) -> Option<(u32, u32)> {
     let i = segment_of_tx(ix.segments, tx)
     while i < ix.segments.len() {
         let raw = ix.segments[i].table.view_of()
-        let l = ix.segments[i].layout
-        let row = lower_bound(raw, l.spends_at, l.spends, SPEND_ROW, key)
-        let at = l.spends_at + row * SPEND_ROW
-        if row < l.spends && std.bytes.load_u64_le(raw, at) == key {
+        let t = ix.segments[i].layout.spends
+        let row = t.bound(raw, key)
+        let at = t.row(row)
+        if row < t.count && std.bytes.load_u64_le(raw, at) == key {
             return .Some((std.bytes.load_u32_le(raw, at + 8), std.bytes.load_u32_le(raw, at + 12)))
         }
         i = i + 1
@@ -401,8 +404,8 @@ pub fn Index.history(ix: Index, script_hash: [u8; 32], from_tx: u32) -> Vec<Hist
         let raw = ix.segments[i].table.view_of()
         let l = ix.segments[i].layout
         if l.first_tx + l.txs <= from_tx { continue }
-        let from = history_bound(raw, l, hi, lo, from_tx)
-        let to = history_bound(raw, l, hi, lo, 0xffffffff)
+        let (first, to) = l.script_rows(raw, hi, lo)
+        let from = if l.first_tx < from_tx { l.row_bound(raw, first, to, from_tx) } else { first }
         if to > from { out.push(HistoryRange { segment: i, from: from, to: to }) }
     }
     out
@@ -411,4 +414,30 @@ pub fn Index.history(ix: Index, script_hash: [u8; 32], from_tx: u32) -> Vec<Hist
 pub fn Index.history_row(ix: Index, segment: u64, row: u64) -> HistoryRow {
     let l = ix.segments[segment].layout
     load_history_row(ix.segments[segment].table.view_of(), l.rows_at + row * HISTORY_ROW)
+}
+
+// Mapped files as plain bytes, which threads can share
+
+@derive(Copy)
+struct TableView { raw: [u8], layout: Layout }
+
+@derive(Copy)
+struct FileView { id: u32, raw: [u8] }
+
+/// The raw bytes of transaction number `tx`.
+fn tx_in(tables: Vec<TableView>, files: Vec<FileView>, tx: u32) -> [u8] from { files } {
+    let lo: u64 = 0
+    let hi = tables.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if tables[mid].layout.first_tx <= tx { lo = mid } else { hi = mid }
+    }
+    let (file, from, to) = place_in(tables[lo].raw, tables[lo].layout, tx)
+    let lo: u64 = 0
+    let hi = files.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if files[mid].id <= file { lo = mid } else { hi = mid }
+    }
+    files[lo].raw[from..to]
 }

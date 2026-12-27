@@ -319,7 +319,7 @@ test "the search in a hash table finds what a plain one does" {
                 if keys[i] > 0 { wanted.push(keys[i] - 1) }
                 if keys[i] < 0xffffffffffffffff { wanted.push(keys[i] + 1) }
             }
-            for k in wanted { assert hash_bound(raw, 0, n, k) == lower_bound(raw, 0, n, KEY_ROW, k) }
+            for k in wanted { assert hash_bound(raw, 0, n, KEY_ROW, 256, k) == lower_bound(raw, 0, n, KEY_ROW, k) }
         }
     }
 }
