@@ -197,6 +197,7 @@ pub fn Index.merkle_block(ix: Index, tx: u32) -> std.bytes.Bytes {
 
 /// A transaction with everything its JSON needs.
 pub struct TxView {
+    id: [u8; 32],
     raw: Vec<u8>,
     tx: Tx,
     /// What each input spends; `None` for a coinbase, or when it is not known any more.
@@ -207,15 +208,89 @@ pub struct TxView {
 
 fn TxIn.outpoint(i: TxIn, raw: [u8]) -> OutPoint { OutPoint { id: i.prev_txid(raw), vout: i.prev_vout(raw) } }
 
-pub fn Index.tx_view(ix: Index, tx: u32) -> TxView needs { std.sys.Fs } fails { Truncated, Gone } {
-    let raw = ix.raw_tx(tx)?
-    let at: u64 = 0
-    let t = take_tx(raw, mut at)?
-    let prevouts: Vec<Option<Prevout>> = Vec.with_capacity(t.inputs.len())
-    for i in 0..t.inputs.len() {
-        prevouts.push(if t.inputs[i].is_null(raw) { .None } else { ix.output(t.inputs[i].outpoint(raw))? })
+/// An output that input `input` of the view `view` spends. A view itself is wanted as its output 0.
+@derive(Copy)
+struct Want { key: u64, view: u64, input: u64 }
+
+fn Want.tx(w: Want) -> u32 { (w.key >> 32).to_u32() }
+
+fn sort_wants(mut wants: Vec<Want>) {
+    wants.sort_unstable_by { a, b => if a.key < b.key { .Less } else if a.key > b.key { .Greater } else { .Equal } }
+}
+
+/// The transactions of `wants[i]` and the ones after it, as far as one read gets them.
+fn Index.run_of(ix: Index, wants: Vec<Want>, i: u64) -> TxRun {
+    let run = TxRun.new(ix.place(wants[i].tx()))
+    for k in i + 1..wants.len() {
+        if wants[k].tx() != wants[k - 1].tx() && !run.add(ix.place(wants[k].tx())) { break }
     }
-    TxView { raw: raw, tx: t, prevouts: prevouts, height: .Some(ix.height_of(tx)) }
+    run
+}
+
+fn held_output(raw: [u8], o: TxOut) -> Prevout { Prevout { value: o.value, script: cut(raw, o.script).to_vec() } }
+
+/// The transactions with the numbers `txs`, in the same order. Whatever they need is read once, in
+/// the order in which the files have it.
+pub fn Index.tx_views(ix: Index, txs: Vec<u32>) -> Vec<TxView> needs { std.sys.Fs } fails { Truncated, Gone } {
+    let wants: Vec<Want> = Vec.with_capacity(txs.len())
+    let raws: Vec<Vec<u8>> = Vec.with_capacity(txs.len())
+    for i in 0..txs.len() {
+        wants.push(Want { key: spend_key(txs[i], 0), view: i, input: 0 })
+        raws.push([])
+    }
+    sort_wants(mut wants)
+    let i: u64 = 0
+    while i < wants.len() {
+        let run = ix.run_of(wants, i)
+        let got = ix.run_bytes(run)?
+        for n in 0..run.places.len() {
+            let tx = wants[i].tx()
+            while i < wants.len() && wants[i].tx() == tx {
+                raws[wants[i].view] = run.cut(got, n).to_vec()
+                i = i + 1
+            }
+        }
+    }
+    let views: Vec<TxView> = Vec.with_capacity(txs.len())
+    for raw in move raws {
+        let at: u64 = 0
+        let t = take_tx(raw, mut at)?
+        let prevouts: Vec<Option<Prevout>> = Vec.with_capacity(t.inputs.len())
+        for _ in 0..t.inputs.len() { prevouts.push(.None) }
+        let tx = txs[views.len()]
+        views.push(TxView { id: ix.txid(tx), raw: raw, tx: t, prevouts: prevouts, height: .Some(ix.height_of(tx)) })
+    }
+    wants.clear()
+    for v in 0..views.len() {
+        for k in 0..views[v].tx.inputs.len() {
+            let input = views[v].tx.inputs[k]
+            if input.is_null(views[v].raw) { continue }
+            let .Some(tx) = ix.find_tx(input.prev_txid(views[v].raw)) else { continue }
+            wants.push(Want { key: spend_key(tx, input.prev_vout(views[v].raw)), view: v, input: k })
+        }
+    }
+    sort_wants(mut wants)
+    i = 0
+    while i < wants.len() {
+        let run = ix.run_of(wants, i)
+        let got = ix.run_bytes(run)?
+        for n in 0..run.places.len() {
+            let raw = run.cut(got, n)
+            let walk = walk_outputs(raw)?
+            let tx = wants[i].tx()
+            while i < wants.len() && wants[i].tx() == tx {
+                let w = wants[i]
+                if walk.output(raw, (w.key & 0xffffffff).to_u32())? is .Some(o) { views[w.view].prevouts[w.input] = .Some(held_output(raw, o)) }
+                i = i + 1
+            }
+        }
+    }
+    views
+}
+
+pub fn Index.tx_view(ix: Index, tx: u32) -> TxView needs { std.sys.Fs } fails { Truncated, Gone } {
+    let views = ix.tx_views([tx])?
+    views.pop() ?? fail Truncated { at: 0 }
 }
 
 fn Mempool.tx_view(m: Mempool, id: Id) -> Option<TxView> fails { Truncated } {
@@ -227,7 +302,7 @@ fn Mempool.tx_view(m: Mempool, id: Id) -> Option<TxView> fails { Truncated } {
     for i in 0..e.tx.prevouts.len() {
         prevouts.push(.Some(Prevout { value: e.tx.prevouts[i].value, script: e.tx.prevouts[i].script.clone() }))
     }
-    .Some(TxView { raw: raw, tx: t, prevouts: prevouts, height: .None })
+    .Some(TxView { id: id.raw, raw: raw, tx: t, prevouts: prevouts, height: .None })
 }
 
 /// The transaction `id`: from the chain, the mempool, or a block that was reorganized away.
@@ -252,7 +327,7 @@ pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<
         if found is .None { found = live.with { l => l.pool.output(prev) } }
         prevouts.push(move found)
     }
-    .Some(TxView { raw: raw, tx: t, prevouts: prevouts, height: .None })
+    .Some(TxView { id: id, raw: raw, tx: t, prevouts: prevouts, height: .None })
 }
 
 pub fn Index.push_status(ix: Index, mut out: std.bytes.Bytes, height: Option<u32>) {
@@ -320,7 +395,7 @@ fn push_input(mut out: std.bytes.Bytes, raw: [u8], i: TxIn, prevout: Option<Prev
 pub fn Index.push_tx(ix: Index, mut out: std.bytes.Bytes, v: TxView, net: Network) {
     let t = v.tx
     out.push_str("{\"txid\":")
-    push_quoted_hash(mut out, t.txid(v.raw))
+    push_quoted_hash(mut out, v.id)
     out.push_str(",\"version\":${t.version},\"locktime\":${t.locktime},\"vin\":[")
     let spent: u64 = 0
     for i in 0..t.inputs.len() {
