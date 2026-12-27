@@ -13,7 +13,7 @@ pub linear struct Store {
     touched: Touched,
 }
 
-const MANIFEST_MAGIC: str = "hematite index 1"
+const MANIFEST_MAGIC: str = "hematite index 2"
 
 /// Segments are merged up to this size. Bigger ones would make lookups a little faster, but a
 /// merge copies everything, and no new block is indexed while it runs.
@@ -58,7 +58,7 @@ fn parse_manifest(text: str) -> (u32, Catalog) fails { Corrupt } {
     let next: u32 = 0
     let done = false
     let lines = text.lines()
-    if lines.len() == 0 || lines[0] != MANIFEST_MAGIC { fail Corrupt { what: "manifest is not from this version" } }
+    if lines.len() == 0 || lines[0] != MANIFEST_MAGIC { fail Corrupt { what: "it was made by another version of Hematite (delete the index folder to build it again)" } }
     for i in 1..lines.len() {
         let words = lines[i].split(" ")
         let n: Vec<u64> = []
@@ -163,13 +163,11 @@ fn Store.commit(mut st: Store, move cat: Catalog) needs { std.sys.Fs } fails { s
 fn Store.touch(mut st: Store, at: u64) {
     // A log that lost something says that everything changed.
     if st.touched.base > 0 { return }
-    let last: Option<Short> = .None
-    for i in 0..st.ix.segments[at].layout.rows {
-        let row = st.ix.history_row(at, i)
-        let key = Short { hi: row.hi, lo: row.lo }
-        // The rows of a script are next to each other.
-        if last != .Some(key) { st.touched.add(key) }
-        last = .Some(key)
+    let raw = st.ix.segments[at].table.view_of()
+    let t = st.ix.segments[at].layout.scripts
+    for i in 0..t.count {
+        let r = load_script_row(raw, t.row(i))
+        st.touched.add(Short { hi: r.hi, lo: r.lo })
     }
 }
 
@@ -244,14 +242,14 @@ fn merge_choice(all: Vec<SegmentRef>) -> Option<u64> {
 }
 
 /// Merges one pair of segments, if there is one to merge.
-pub fn Store.merge_step(mut st: Store) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+pub fn Store.merge_step(mut st: Store) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt } {
     let .Some(at) = merge_choice(st.cat.segments) else { return false }
     st.merge_run(at, at + 2)?
     true
 }
 
 /// Replaces segments `from..to` with one.
-pub fn Store.merge_run(mut st: Store, from: u64, to: u64) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+pub fn Store.merge_run(mut st: Store, from: u64, to: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt } {
     let files: Vec<u32> = []
     for i in from..to {
         for f in st.ix.segments[i].files() { files.push(f) }
@@ -304,10 +302,15 @@ pub fn Store.merge_run(mut st: Store, from: u64, to: u64) needs { std.sys.Fs } f
     st.commit(move cat)?
 }
 
-fn Store.write_table(st: Store, from: u64, to: u64, moved: Vec<Moved>, id: u32) -> Layout needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Store.write_table(st: Store, from: u64, to: u64, moved: Vec<Moved>, id: u32) -> Layout needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(segment_path(st.dir, id), .Truncate)?
     defer { std.sys.Fs.close_quiet(move fd) }
-    let l = write_merged(st.ix.segments[from..to], moved, fd)?
+    let tables: Vec<TableView> = []
+    let first = st.ix.segments[from].layout.from
+    for s in st.ix.segments {
+        if s.layout.from >= first && tables.len() < to - from { tables.push(TableView { raw: s.table.view_of(), layout: s.layout }) }
+    }
+    let l = write_merged(tables, moved, fd)?
     std.sys.Fs.sync(fd, .Ordered)?
     l
 }

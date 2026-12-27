@@ -126,7 +126,7 @@ fn publish(mut st: Store, live: std.sync.Mutex<Live>, from_tx: u32) needs { std.
 
 /// Merges segments for as long as there are some to merge. Each result is published at once, so
 /// that the files it replaces don't pile up.
-pub fn merge_all(mut st: Store, live: std.sync.Mutex<Live>) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+pub fn merge_all(mut st: Store, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Corrupt } {
     while st.merge_step()? { publish(mut st, live, st.ix.tx_count()) }
 }
 

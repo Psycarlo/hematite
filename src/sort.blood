@@ -1,0 +1,96 @@
+// Sorting on all cores.
+namespace hematite
+
+/// Consecutive items that one thread works on.
+@derive(Copy)
+struct Share { from: u64, to: u64 }
+
+/// Splits `0..count` for the threads, into shares of at least `least` items, except the last.
+fn shares(count: u64, least: u64) -> Vec<Share> needs { std.tasks.Tasks } {
+    let each = count / (std.tasks.Tasks.width() * 4) + 1
+    if each < least { each = least }
+    let out: Vec<Share> = []
+    let at: u64 = 0
+    while at < count {
+        let end = min_u64(at + each, count)
+        out.push(Share { from: at, to: end })
+        at = end
+    }
+    out
+}
+
+/// A row to sort.
+trait Sorted {
+    fn order(a: Self, b: Self) -> Ordering
+
+    /// Rows that this calls equal are never split up between two pieces. It must not contradict
+    /// `order`.
+    fn group(a: Self, b: Self) -> Ordering
+
+    /// The same row, for another list.
+    fn copied(a: Self) -> Self from {}
+}
+
+fn compare_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// The first row of the sorted `run` that doesn't come before the group of `key`.
+fn group_start<T: Sorted>(run: Vec<T>, key: T) -> u64 {
+    let lo: u64 = 0
+    let hi = run.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if Sorted.group<T>(run[mid], key) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Fewer rows than this are sorted by one thread.
+const SORT_ALONE: u64 = 8192
+
+/// How many samples are taken for every piece: more make the pieces more alike.
+const SAMPLES_EACH: u64 = 16
+
+/// Sorts the rows of `runs`, each sorted already. The result is in consecutive pieces.
+fn sort_runs<T: Sorted + std.Portable + std.Shareable>(runs: Vec<Vec<T>>) -> Vec<Vec<T>> needs { std.tasks.Tasks } {
+    let total: u64 = 0
+    for i in 0..runs.len() { total = total + runs[i].len() }
+    let splits: Vec<T> = []
+    if total >= SORT_ALONE {
+        let pieces = std.tasks.Tasks.width() * 4
+        let samples: Vec<T> = []
+        let every = total / (pieces * SAMPLES_EACH) + 1
+        let at = every / 2
+        for i in 0..runs.len() {
+            while at < runs[i].len() {
+                samples.push(Sorted.copied<T>(runs[i][at]))
+                at = at + every
+            }
+            at = at - runs[i].len()
+        }
+        samples.sort_unstable_by { a, b => Sorted.order<T>(a, b) }
+        for i in 1..pieces {
+            splits.push(Sorted.copied<T>(samples[i * samples.len() / pieces]))
+        }
+    }
+    let numbers: Vec<u64> = []
+    for i in 0..splits.len() + 1 { numbers.push(i) }
+    std.tasks.par_map_dynamic(numbers, 1) { n =>
+        // The piece's part of every run.
+        let cuts: Vec<Share> = Vec.with_capacity(runs.len())
+        let size: u64 = 0
+        for i in 0..runs.len() {
+            let from = if n == 0 { 0 } else { group_start(runs[i], splits[n - 1]) }
+            let to = if n == splits.len() { runs[i].len() } else { group_start(runs[i], splits[n]) }
+            cuts.push(Share { from: from, to: to })
+            size = size + to - from
+        }
+        let out: Vec<T> = Vec.with_capacity(size)
+        for i in 0..runs.len() {
+            for k in cuts[i].from..cuts[i].to { out.push(Sorted.copied<T>(runs[i][k])) }
+        }
+        out.sort_unstable_by { a, b => Sorted.order<T>(a, b) }
+        out
+    }
+}

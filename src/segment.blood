@@ -3,28 +3,56 @@
 // A segment never changes once written. Transactions have a global number, counted from the
 // genesis coinbase; rows refer to transactions by that number, so merging never rewrites rows.
 //
-//   header        64 bytes: magic, first height, blocks, first tx number, txs, spends, rows
+//   header        64 bytes: magic, first height, blocks, first tx number, txs, spends, history
+//                 rows, scripts, file length
 //   blocks       144 bytes each, by height: hash, header, where the raw block is
-//   txids         32 bytes each, by tx number
-//   offsets        4 bytes each, by tx number: where the tx starts in its block
+//   first txs      4 bytes each, by height: the number of the block's first transaction
+//   txs           36 bytes each, by tx number: txid, where the tx starts in its block
 //   tx index      12 bytes each: first 8 bytes of the txid -> tx number
 //   block index   12 bytes each: first 8 bytes of the block hash -> height
 //   spends        16 bytes each: (tx number, output) -> (tx number, input)
-//   history       40 bytes each: script hash, tx number, input or output, value, spent output
+//   history       24 bytes each: tx number, input or output, value, spent output
+//   scripts       20 bytes each: script hash -> its first history row
+//
+// The tx index, the spends and the scripts are each followed by a fence: the key of every 256th
+// row. The fences are small enough to stay in memory, so a lookup in a table that isn't reads
+// one or two pages of it.
 namespace hematite
 
 pub const SEGMENT_HEADER: u64 = 64
 pub const BLOCK_ROW: u64 = 144
-pub const TXID_ROW: u64 = 32
-pub const OFFSET_ROW: u64 = 4
+pub const FIRST_ROW: u64 = 4
+pub const TX_ROW: u64 = 36
 pub const KEY_ROW: u64 = 12
 pub const SPEND_ROW: u64 = 16
-pub const HISTORY_ROW: u64 = 40
+pub const HISTORY_ROW: u64 = 24
+pub const SCRIPT_ROW: u64 = 20
 
-const SEGMENT_MAGIC: [u8; 8] = b"HEMATIT1"
+/// A fence has the key of one row in so many.
+pub const FENCE_ROWS: u64 = 256
+pub const FENCE_KEY: u64 = 8
+
+const SEGMENT_MAGIC: [u8; 8] = b"HEMATIT2"
 
 /// A file on disk that this program did not write, or that was cut short.
 pub struct Corrupt { what: str }
+
+/// Rows sorted by the u64 that each starts with, and their fence.
+@derive(Copy)
+pub struct Table { at: u64, count: u64, stride: u64, fence_at: u64 }
+
+/// How many keys the fence of `count` rows has.
+pub fn fence_len(count: u64) -> u64 { (count + FENCE_ROWS - 1) / FENCE_ROWS }
+
+fn Table.new(at: u64, count: u64, stride: u64) -> Table {
+    Table { at: at, count: count, stride: stride, fence_at: align8(at + count * stride) }
+}
+
+/// Where the table's fence ends.
+fn Table.end(t: Table) -> u64 { t.fence_at + fence_len(t.count) * FENCE_KEY }
+
+/// Where row `i` is.
+pub fn Table.row(t: Table, i: u64) -> u64 { t.at + i * t.stride }
 
 /// What a segment holds and where each table starts in its file.
 @derive(Copy)
@@ -33,43 +61,50 @@ pub struct Layout {
     blocks: u32,
     first_tx: u32,
     txs: u32,
-    spends: u64,
+    /// How many history rows there are.
     rows: u64,
     blocks_at: u64,
-    txids_at: u64,
-    offsets_at: u64,
-    tx_index_at: u64,
+    firsts_at: u64,
+    txs_at: u64,
+    tx_index: Table,
     block_index_at: u64,
-    spends_at: u64,
+    spends: Table,
     rows_at: u64,
+    scripts: Table,
     end: u64,
 }
 
 fn align8(n: u64) -> u64 { (n + 7) / 8 * 8 }
 
-pub fn Layout.new(from: u32, blocks: u32, first_tx: u32, txs: u32, spends: u64, rows: u64) -> Layout {
-    let txids_at = SEGMENT_HEADER + blocks.to_u64() * BLOCK_ROW
-    let offsets_at = txids_at + txs.to_u64() * TXID_ROW
-    let tx_index_at = align8(offsets_at + txs.to_u64() * OFFSET_ROW)
-    let block_index_at = align8(tx_index_at + txs.to_u64() * KEY_ROW)
-    let spends_at = align8(block_index_at + blocks.to_u64() * KEY_ROW)
-    let rows_at = spends_at + spends * SPEND_ROW
+pub fn Layout.new(from: u32, blocks: u32, first_tx: u32, txs: u32, spends: u64, rows: u64, scripts: u64) -> Layout {
+    let firsts_at = SEGMENT_HEADER + blocks.to_u64() * BLOCK_ROW
+    let txs_at = align8(firsts_at + blocks.to_u64() * FIRST_ROW)
+    let tx_index = Table.new(align8(txs_at + txs.to_u64() * TX_ROW), txs.to_u64(), KEY_ROW)
+    let block_index_at = tx_index.end()
+    let spend_table = Table.new(align8(block_index_at + blocks.to_u64() * KEY_ROW), spends, SPEND_ROW)
+    let rows_at = spend_table.end()
+    let script_table = Table.new(rows_at + rows * HISTORY_ROW, scripts, SCRIPT_ROW)
     Layout {
         from: from,
         blocks: blocks,
         first_tx: first_tx,
         txs: txs,
-        spends: spends,
         rows: rows,
         blocks_at: SEGMENT_HEADER,
-        txids_at: txids_at,
-        offsets_at: offsets_at,
-        tx_index_at: tx_index_at,
+        firsts_at: firsts_at,
+        txs_at: txs_at,
+        tx_index: tx_index,
         block_index_at: block_index_at,
-        spends_at: spends_at,
+        spends: spend_table,
         rows_at: rows_at,
-        end: rows_at + rows * HISTORY_ROW,
+        scripts: script_table,
+        end: script_table.end(),
     }
+}
+
+/// The same layout with another number of scripts, whose table is the last.
+pub fn Layout.with_scripts(l: Layout, scripts: u64) -> Layout {
+    Layout.new(l.from, l.blocks, l.first_tx, l.txs, l.spends.count, l.rows, scripts)
 }
 
 pub fn Layout.push_header(l: Layout, mut out: std.bytes.Bytes) {
@@ -78,10 +113,10 @@ pub fn Layout.push_header(l: Layout, mut out: std.bytes.Bytes) {
     out.push_u32_le(l.blocks)
     out.push_u32_le(l.first_tx)
     out.push_u32_le(l.txs)
-    out.push_u64_le(l.spends)
+    out.push_u64_le(l.spends.count)
     out.push_u64_le(l.rows)
+    out.push_u64_le(l.scripts.count)
     out.push_u64_le(l.end)
-    out.push_u64_le(0)
     out.push_u64_le(0)
 }
 
@@ -96,8 +131,9 @@ pub fn read_layout(raw: [u8]) -> Layout fails { Corrupt } {
         std.bytes.load_u32_le(raw, 20),
         std.bytes.load_u64_le(raw, 24),
         std.bytes.load_u64_le(raw, 32),
+        std.bytes.load_u64_le(raw, 40),
     )
-    if l.end != raw.len || std.bytes.load_u64_le(raw, 40) != raw.len {
+    if l.end != raw.len || std.bytes.load_u64_le(raw, 48) != raw.len {
         fail Corrupt { what: "segment file has the wrong length" }
     }
     l
@@ -156,9 +192,6 @@ pub const SPEND_BIT: u32 = 0x80000000
 /// One change to a script's history: an output paying it, or an input spending such an output.
 @derive(Copy)
 pub struct HistoryRow {
-    /// The first 16 bytes of the script hash, big-endian.
-    hi: u64,
-    lo: u64,
     tx: u32,
     /// Output number, or input number with `SPEND_BIT`.
     slot: u32,
@@ -173,8 +206,6 @@ pub fn HistoryRow.is_spend(r: HistoryRow) -> bool { r.slot & SPEND_BIT != 0 }
 pub fn HistoryRow.index(r: HistoryRow) -> u32 { r.slot & 0x7fffffff }
 
 pub fn push_history_row(mut out: std.bytes.Bytes, r: HistoryRow) {
-    out.push_u64_le(r.hi)
-    out.push_u64_le(r.lo)
     out.push_u32_le(r.tx)
     out.push_u32_le(r.slot)
     out.push_u64_le(r.value)
@@ -184,14 +215,38 @@ pub fn push_history_row(mut out: std.bytes.Bytes, r: HistoryRow) {
 
 pub fn load_history_row(raw: [u8], at: u64) -> HistoryRow {
     HistoryRow {
+        tx: std.bytes.load_u32_le(raw, at),
+        slot: std.bytes.load_u32_le(raw, at + 4),
+        value: std.bytes.load_u64_le(raw, at + 8),
+        prev_tx: std.bytes.load_u32_le(raw, at + 16),
+        prev_vout: std.bytes.load_u32_le(raw, at + 20),
+    }
+}
+
+/// A script with history: the first 16 bytes of its hash, big-endian, and its first history row.
+/// Its rows end where the next script's start.
+@derive(Copy)
+pub struct ScriptRow { hi: u64, lo: u64, first: u32 }
+
+pub fn push_script_row(mut out: std.bytes.Bytes, r: ScriptRow) {
+    out.push_u64_le(r.hi)
+    out.push_u64_le(r.lo)
+    out.push_u32_le(r.first)
+}
+
+pub fn load_script_row(raw: [u8], at: u64) -> ScriptRow {
+    ScriptRow {
         hi: std.bytes.load_u64_le(raw, at),
         lo: std.bytes.load_u64_le(raw, at + 8),
-        tx: std.bytes.load_u32_le(raw, at + 16),
-        slot: std.bytes.load_u32_le(raw, at + 20),
-        value: std.bytes.load_u64_le(raw, at + 24),
-        prev_tx: std.bytes.load_u32_le(raw, at + 32),
-        prev_vout: std.bytes.load_u32_le(raw, at + 36),
+        first: std.bytes.load_u32_le(raw, at + 16),
     }
+}
+
+/// The history row where the rows of script number `i` start; the end of the rows for the number
+/// after the last.
+pub fn Layout.script_start(l: Layout, raw: [u8], i: u64) -> u64 {
+    if i == l.scripts.count { return l.rows }
+    std.bytes.load_u32_le(raw, l.scripts.row(i) + 16).to_u64()
 }
 
 /// Spends sort by this: the spent transaction's number, then the output.
@@ -213,46 +268,72 @@ pub fn lower_bound(raw: [u8], at: u64, count: u64, stride: u64, key: u64) -> u64
     bound_between(raw, at, stride, 0, count, key)
 }
 
-/// `lower_bound` for a table of hashes, which has fewer than 2^32 rows.
+/// `lower_bound` for rows that start with a hash, fewer than 2^32 of them.
 ///
-/// Hashes are spread evenly, so the search starts where `key` should be and widens from there.
-/// When the table is not in memory, that reads two or three pages from disk instead of ten.
-pub fn hash_bound(raw: [u8], at: u64, count: u64, key: u64) -> u64 {
+/// Hashes are spread evenly, so the search starts where `key` should be and widens from there,
+/// `first_step` rows at first. When the table is not in memory, that reads two or three pages
+/// from disk instead of ten.
+pub fn hash_bound(raw: [u8], at: u64, count: u64, stride: u64, first_step: u64, key: u64) -> u64 {
     let lo: u64 = 0
     let hi = count
-    let step: u64 = 256
+    let step = first_step
     let guess = ((key >> 32) * count) >> 32
-    if guess < count && std.bytes.load_u64_le(raw, at + guess * KEY_ROW) < key {
+    if guess < count && std.bytes.load_u64_le(raw, at + guess * stride) < key {
         lo = guess + 1
-        while lo + step < count && std.bytes.load_u64_le(raw, at + (lo + step) * KEY_ROW) < key {
+        while lo + step < count && std.bytes.load_u64_le(raw, at + (lo + step) * stride) < key {
             lo = lo + step + 1
             step = step * 2
         }
         if lo + step < count { hi = lo + step }
     } else {
         hi = guess
-        while hi > step && std.bytes.load_u64_le(raw, at + (hi - step) * KEY_ROW) >= key {
+        while hi > step && std.bytes.load_u64_le(raw, at + (hi - step) * stride) >= key {
             hi = hi - step
             step = step * 2
         }
         if hi > step { lo = hi - step }
     }
-    bound_between(raw, at, KEY_ROW, lo, hi, key)
+    bound_between(raw, at, stride, lo, hi, key)
 }
 
-/// The first history row at or after (`hi_key`, `lo_key`, `tx`).
-pub fn history_bound(raw: [u8], l: Layout, hi_key: u64, lo_key: u64, tx: u32) -> u64 {
-    let lo: u64 = 0
-    let hi = l.rows
+/// The first row at or after `key`, when `fence` is the first key of the fence that is.
+fn Table.within(t: Table, raw: [u8], fence: u64, key: u64) -> u64 {
+    if fence == 0 { return 0 }
+    // The row of the fence key before is smaller than `key`; the row of this one is not.
+    let to = if fence * FENCE_ROWS < t.count { fence * FENCE_ROWS } else { t.count }
+    bound_between(raw, t.at, t.stride, (fence - 1) * FENCE_ROWS + 1, to, key)
+}
+
+/// The first row whose key is at least `key`.
+pub fn Table.bound(t: Table, raw: [u8], key: u64) -> u64 {
+    t.within(raw, lower_bound(raw, t.fence_at, fence_len(t.count), FENCE_KEY, key), key)
+}
+
+/// `Table.bound` for keys that are hashes.
+pub fn Table.hash_bound(t: Table, raw: [u8], key: u64) -> u64 {
+    t.within(raw, hash_bound(raw, t.fence_at, fence_len(t.count), FENCE_KEY, 16, key), key)
+}
+
+/// The history rows of the script with this hash: numbers `from..to`, by transaction. Empty when
+/// it has none.
+pub fn Layout.script_rows(l: Layout, raw: [u8], hi: u64, lo: u64) -> (u64, u64) {
+    let i = l.scripts.hash_bound(raw, hi)
+    while i < l.scripts.count {
+        let r = load_script_row(raw, l.scripts.row(i))
+        if r.hi != hi || r.lo > lo { break }
+        if r.lo == lo { return (r.first.to_u64(), l.script_start(raw, i + 1)) }
+        i = i + 1
+    }
+    (0, 0)
+}
+
+/// The first of the history rows `from..to`, all of one script, at or after transaction `tx`.
+pub fn Layout.row_bound(l: Layout, raw: [u8], from: u64, to: u64, tx: u32) -> u64 {
+    let lo = from
+    let hi = to
     while lo < hi {
         let mid = (lo + hi) / 2
-        let at = l.rows_at + mid * HISTORY_ROW
-        let a = std.bytes.load_u64_le(raw, at)
-        let less = if a != hi_key { a < hi_key } else {
-            let b = std.bytes.load_u64_le(raw, at + 8)
-            if b != lo_key { b < lo_key } else { std.bytes.load_u32_le(raw, at + 16) < tx }
-        }
-        if less { lo = mid + 1 } else { hi = mid }
+        if std.bytes.load_u32_le(raw, l.rows_at + mid * HISTORY_ROW) < tx { lo = mid + 1 } else { hi = mid }
     }
     lo
 }

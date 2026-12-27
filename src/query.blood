@@ -409,8 +409,6 @@ pub fn Index.history_page(ix: Index, script_hash: [u8; 32], after: Option<[u8; 3
     let out: Vec<u32> = []
     let ranges = ix.history(script_hash, 0)
     if ranges.len() == 0 { return out }
-    let hi = std.bytes.load_u64_be(script_hash, 0)
-    let lo = std.bytes.load_u64_be(script_hash, 8)
     let r = ranges.len() - 1
     let at = ranges[r].to
     let skip: Option<u32> = .None
@@ -421,10 +419,10 @@ pub fn Index.history_page(ix: Index, script_hash: [u8; 32], after: Option<[u8; 3
         if ranges[r].segment != s { return out }
         let raw = ix.segments[s].table.view_of()
         let l = ix.segments[s].layout
-        let row = history_bound(raw, l, hi, lo, tx)
+        let row = l.row_bound(raw, ranges[r].from, ranges[r].to, tx)
         if row >= ranges[r].to || ix.history_row(s, row).tx != tx { return out }
         let b = ix.block(ix.height_of(tx))
-        at = history_bound(raw, l, hi, lo, b.first_tx + b.txs)
+        at = l.row_bound(raw, row, ranges[r].to, b.first_tx + b.txs)
         skip = .Some(tx)
     }
     loop {
@@ -436,7 +434,7 @@ pub fn Index.history_page(ix: Index, script_hash: [u8; 32], after: Option<[u8; 3
         // The rows of one block.
         let s = ranges[r].segment
         let first = ix.block(ix.height_of(ix.history_row(s, at - 1).tx)).first_tx
-        let from = history_bound(ix.segments[s].table.view_of(), ix.segments[s].layout, hi, lo, first)
+        let from = ix.segments[s].layout.row_bound(ix.segments[s].table.view_of(), ranges[r].from, at, first)
         let group: Vec<HistoryTx> = []
         for i in from..at {
             let row = ix.history_row(s, i)
