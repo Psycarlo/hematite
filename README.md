@@ -56,25 +56,25 @@ Compared with [Blockstream's electrs](https://github.com/Blockstream/electrs) (`
 
 | | electrs | Hematite |
 | --- | ---: | ---: |
-| Time to build the index | 55.3 s | **17.2 s** |
-| CPU time to build the index | 109 s | **7.6 s** |
-| Peak memory while building | 6,872 MB | **2,038 MB** |
-| Index on disk | 2,542 MB | **1,458 MB** |
+| Time to build the index | 55.3 s | **2.8 s** |
+| CPU time to build the index | 109 s | **8.3 s** |
+| Peak memory while building | 6,872 MB | **1,536 MB** |
+| Index on disk | 2,542 MB | **764 MB** |
 | Memory with 1,800 Electrum clients | 882 MB | **25 MB** |
-| New block reaches all 1,800 clients | 84 ms | **24 ms** |
+| New block reaches all 1,800 clients | 84 ms | **21 ms** |
 
 | Requests per second | electrs | Hematite | |
 | --- | ---: | ---: | ---: |
-| Transaction | 121,000 | **202,000** | 1.7× |
-| Merkle proof | 7,460 | **21,000** | 2.8× |
-| Address | 179,000 | **213,000** | 1.2× |
-| Address transactions | 68,900 | **136,000** | 2.0× |
-| Busy address | **204,000** | 166,000 | 0.8× |
-| Electrum history | 165,000 | **219,000** | 1.3× |
-| Electrum balance | 168,000 | **218,000** | 1.3× |
-| Electrum balance, busy script | **182,000** | 169,000 | 0.9× |
+| Transaction | 121,000 | **198,000** | 1.6× |
+| Merkle proof | 7,460 | **21,800** | 2.9× |
+| Address | 179,000 | **223,000** | 1.2× |
+| Address transactions | 68,900 | **142,000** | 2.1× |
+| Busy address | **204,000** | 190,000 | 0.9× |
+| Electrum history | 165,000 | **224,000** | 1.4× |
+| Electrum balance | 168,000 | **225,000** | 1.3× |
+| Electrum balance, busy script | 182,000 | **195,000** | 1.1× |
 
-electrs wins on busy addresses because it stores their totals after the first request. Hematite only does that above 10,000 entries.
+electrs is slightly ahead on busy addresses because it stores their totals after the first request. Hematite only does that above 10,000 entries.
 
 <details>
 <summary>All requests and how this was measured</summary>
@@ -83,27 +83,27 @@ electrs wins on busy addresses because it stores their totals after the first re
 
 | Requests per second | electrs | Hematite | |
 | --- | ---: | ---: | ---: |
-| REST: transaction | 121,000 | 202,000 | 1.7× |
-| REST: merkle proof | 7,460 | 21,000 | 2.8× |
-| REST: address | 179,000 | 213,000 | 1.2× |
-| REST: address transactions | 68,900 | 136,000 | 2.0× |
-| REST: address UTXOs | 185,000 | 212,000 | 1.1× |
-| REST: busy address | 204,000 | 166,000 | 0.8× |
-| REST: busy address transactions | 7,930 | 19,700 | 2.5× |
-| REST: busy address UTXOs | 36,300 | 29,800 | 0.8× |
-| REST: block transactions | 10,300 | 26,200 | 2.5× |
-| REST: tip height | 218,000 | 226,000 | 1.0× |
-| Electrum: transaction | 183,000 | 218,000 | 1.2× |
-| Electrum: merkle proof | 7,500 | 20,600 | 2.8× |
-| Electrum: balance | 168,000 | 218,000 | 1.3× |
-| Electrum: history | 165,000 | 219,000 | 1.3× |
-| Electrum: history, hundreds of entries | 16,900 | 53,800 | 3.2× |
-| Electrum: unspent, hundreds of entries | 83,800 | 75,800 | 0.9× |
-| Electrum: balance, busy script | 182,000 | 169,000 | 0.9× |
+| REST: transaction | 121,000 | 198,000 | 1.6× |
+| REST: merkle proof | 7,460 | 21,800 | 2.9× |
+| REST: address | 179,000 | 223,000 | 1.2× |
+| REST: address transactions | 68,900 | 142,000 | 2.1× |
+| REST: address UTXOs | 185,000 | 223,000 | 1.2× |
+| REST: busy address | 204,000 | 190,000 | 0.9× |
+| REST: busy address transactions | 7,930 | 23,600 | 3.0× |
+| REST: busy address UTXOs | 36,300 | 38,300 | 1.1× |
+| REST: block transactions | 10,300 | 26,400 | 2.6× |
+| REST: tip height | 218,000 | 229,000 | 1.0× |
+| Electrum: transaction | 183,000 | 225,000 | 1.2× |
+| Electrum: merkle proof | 7,500 | 21,900 | 2.9× |
+| Electrum: balance | 168,000 | 225,000 | 1.3× |
+| Electrum: history | 165,000 | 224,000 | 1.4× |
+| Electrum: history, hundreds of entries | 16,900 | 75,700 | 4.5× |
+| Electrum: unspent, hundreds of entries | 83,800 | 93,200 | 1.1× |
+| Electrum: balance, busy script | 182,000 | 195,000 | 1.1× |
 
-- **Machine:** Apple M4, 10 cores, 16 GB, macOS. One server under test at a time, with nothing else heavy running.
+- **Machine:** Apple M4, 10 cores, 16 GB, macOS. One server under test at a time, with nothing else heavy running. The numbers of electrs were measured earlier than those of Hematite.
 - **Chain:** generated regtest chain of 1,500 blocks and 2.9 million transactions, 672 MB. It fits in memory, so mainnet with a cold disk will look different.
-- **Index:** median of 3 runs. Hematite briefly needs up to twice the final disk space.
+- **Index:** median of 3 runs. Hematite's index is without the blocks themselves, which it reads from Bitcoin Core's files. While it is being built, it briefly takes about a third more disk space.
 - **Clients:** each subscribed to headers and 20 scripts, with empty blocks. Median of 3 runs.
 - **Requests:** 32 connections, warm, median of 4 to 6 runs of one second. Differences of 10% are noise.
 
