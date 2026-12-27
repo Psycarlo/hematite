@@ -88,6 +88,8 @@ fn start_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: O
         if live.with({ l => l.is_hopeless() }) { return false }
         std.sys.Clock.sleep(std.time.seconds(1))
     }
+    // A reorganization can have come before the blocks that are missing were looked for.
+    if !st.looks_right() { live.with { l => l.lose(l.cat.version) } }
     // What is still lost now was looked for, unless bitcoind had less blocks just before.
     if live.with({ l => l.is_lost() }) { follow_chain(mut st, mut r, live, blocks_dir, mut shown)? }
     !live.with { l => l.is_lost() || l.is_hopeless() }
