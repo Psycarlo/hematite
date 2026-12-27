@@ -197,8 +197,10 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     let electrum = open_listener(o.electrum_addr)?
     let metrics = open_listener(o.monitoring_addr)?
     std.sys.Stdio.eprintln("height ${st.ix.height_count() - 1}, serving on http://${o.http_addr.text()} and for Electrum on ${o.electrum_addr.text()}")
+    let parts = st.ix.hot_parts(WARM_KEYS)
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        all.push(fork { read_parts(o.db_dir, parts) })
         for i in 0..o.threads { all.push(fork { run_server(o, node, key, .Rest, i, rest, most, jobs, done, ears, live) }) }
         for i in 0..o.threads { all.push(fork { run_server(o, node, key, .Electrum, o.threads + i, electrum, talks, jobs, done, ears, live) }) }
         all.push(fork { run_server(o, node, key, .Metrics, 2 * o.threads, metrics, most, jobs, done, ears, live) })
