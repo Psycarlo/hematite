@@ -176,6 +176,7 @@ pub fn Store.append(mut st: Store, batch: Batch) needs { std.sys.Fs, std.tasks.T
     let file = st.take_id()
     let id = st.take_id()
     let table = build_segment(st.ix, batch, file)?
+    if !roots_match(table.view_of(), read_layout(table.view_of())?) { fail Corrupt { what: "a block has other transactions than its header says" } }
     write_new(block_path(st.dir, file), batch.raw.view_of())?
     write_new(segment_path(st.dir, id), table.view_of())?
     let cat = st.cat.clone_of()

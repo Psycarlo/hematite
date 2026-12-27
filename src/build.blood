@@ -471,6 +471,46 @@ pub fn build_segment(ix: Index, batch: Batch, file: u32) -> std.bytes.Bytes need
     out
 }
 
+/// The Merkle root over the ids of `n` transactions, the first of which has its row at `at`.
+fn merkle_root(table: [u8], at: u64, n: u64) -> [u8; 32] {
+    if n == 0 { return [0; 32] }
+    let level = std.bytes.Bytes.with_capacity(32 * (n + 1))
+    for i in 0..n { level.push_bytes(table[at + i * TX_ROW..at + i * TX_ROW + 32]) }
+    let left = n
+    while left > 1 {
+        if left % 2 == 1 {
+            // An odd one out pairs with itself.
+            level.truncate(32 * left)
+            let last = load32(level.view_of(), 32 * (left - 1))
+            level.push_bytes(last)
+        }
+        left = (left + 1) / 2
+        for i in 0..left {
+            let up = sha256d(level.view_of()[64 * i..64 * i + 64])
+            level.copy_from_slice(32 * i, up, 0, 32)
+        }
+    }
+    load32(level.view_of(), 0)
+}
+
+/// Whether the transactions in the new table `raw` are the ones that its block headers stand for.
+pub fn roots_match(raw: [u8], l: Layout) -> bool needs { std.tasks.Tasks } {
+    let good = std.tasks.par_map(shares(l.blocks.to_u64(), 64)) { p =>
+        loop (i: u64 = p.from) {
+            if i == p.to { break true }
+            let at = l.blocks_at + i * BLOCK_ROW
+            let b = load_block_row(raw, at)
+            // The header starts after the block's hash, and has the root after the previous one's.
+            if merkle_root(raw, l.tx_row(b.first_tx), b.txs.to_u64()) != load32(raw, at + 32 + 36) { break false }
+            continue(i + 1)
+        }
+    }
+    for g in good {
+        if !g { return false }
+    }
+    true
+}
+
 /// Appends script rows whose history rows count from `base`.
 fn push_scripts(mut out: std.bytes.Bytes, scripts: [u8], base: u32) {
     let at: u64 = 0

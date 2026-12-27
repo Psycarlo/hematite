@@ -6,6 +6,8 @@ struct FakeNode {
     len: u64,
     /// How many calls for a block's hash it refuses before it answers one.
     refusals: u64,
+    /// How many blocks it gave out.
+    given: u64,
     /// Stop when the client is gone.
     quit: bool,
 }
@@ -35,7 +37,9 @@ priv fn fake_result(mut node: FakeNode, call: std.json.Cursor) -> str fails { st
     if method == "getblock" {
         let hash = first.as_str()?
         for i in 0..node.len {
-            if node.hash_of(i) == hash { return "\"result\":\"${hex_text(node.blocks[i])}\",\"error\":null" }
+            if node.hash_of(i) != hash { continue }
+            node.given = node.given + 1
+            return "\"result\":\"${hex_text(node.blocks[i])}\",\"error\":null"
         }
     }
     "\"result\":null,\"error\":{\"code\":-1,\"message\":\"unknown\"}"
@@ -99,9 +103,9 @@ priv fn shown_blocks(live: std.sync.Mutex<Live>) -> u32 {
 }
 
 /// The message or code of bitcoind's refusal, or "ok".
-priv fn follow_text(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+priv fn follow_text(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     try {
-        while catch_up(mut st, mut r, live)? {}
+        while catch_up(mut st, mut r, live, blocks_dir)? {}
         "ok"
     } catch {
         RpcError.Down { message } => message,
@@ -120,12 +124,12 @@ priv fn follow_story(addr: std.sys.SocketAddr, state: std.sync.Mutex<FakeNode>) 
     defer { let _ = std.sync.Mutex.into_inner(move live) }
     let seen: Vec<str> = []
 
-    let first = follow_text(mut st, mut r, live)?
+    let first = follow_text(mut st, mut r, live, .None)?
     seen.push("$first ${shown_blocks(live)}")
 
     // One block less, as after `invalidateblock`: shown as well, not only stored.
     state.with { n => n.len = 119 }
-    let shorter = follow_text(mut st, mut r, live)?
+    let shorter = follow_text(mut st, mut r, live, .None)?
     seen.push("$shorter ${shown_blocks(live)}")
 
     // Calls that are refused for another reason don't take blocks out.
@@ -133,15 +137,15 @@ priv fn follow_story(addr: std.sys.SocketAddr, state: std.sync.Mutex<FakeNode>) 
         n.len = 121
         n.refusals = 3
     }
-    let unsure = follow_text(mut st, mut r, live)?
+    let unsure = follow_text(mut st, mut r, live, .None)?
     seen.push("$unsure ${shown_blocks(live)} ${st.ix.height_count()}")
     state.with { n => n.refusals = 0 }
-    let longer = follow_text(mut st, mut r, live)?
+    let longer = follow_text(mut st, mut r, live, .None)?
     seen.push("$longer ${shown_blocks(live)}")
 
     // bitcoind builds its index again.
     state.with { n => n.len = 3 }
-    let far = follow_text(mut st, mut r, live)?
+    let far = follow_text(mut st, mut r, live, .None)?
     seen.push("$far ${shown_blocks(live)} ${st.ix.height_count()}")
     seen
 }
@@ -151,7 +155,7 @@ test "the index follows a chain that gets shorter, longer, and unsure" {
         let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
         let listener = std.os.into_raw(move l)
-        let state = std.sync.Mutex.new(FakeNode { blocks: long_chain(130), len: 120, refusals: 0, quit: false })
+        let state = std.sync.Mutex.new(FakeNode { blocks: long_chain(130), len: 120, refusals: 0, given: 0, quit: false })
         defer { let _ = std.sync.Mutex.into_inner(move state) }
         let seen: Vec<str> = []
         scope {
@@ -168,6 +172,63 @@ test "the index follows a chain that gets shorter, longer, and unsure" {
         assert seen[2] == "refused -28 119 119"
         assert seen[3] == "ok 121"
         assert seen[4].starts_with("bitcoind has fewer blocks") && seen[4].ends_with(" 121 121")
+    }
+}
+
+/// Indexes the whole chain in `ix`, with the block files in `dir`: how it went, and how many blocks
+/// bitcoind was asked for.
+priv fn import_text(addr: std.sys.SocketAddr, state: std.sync.Mutex<FakeNode>, ix: str, dir: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+    let r = Rpc.new(addr, .Given { text: "a:b" })
+    defer { r.disconnect() }
+    let st = open_store(ix)?
+    defer { st.close() }
+    let live = std.sync.Mutex.new(Live.new(st.cat)?)
+    defer { let _ = std.sync.Mutex.into_inner(move live) }
+    state.with { n => n.given = 0 }
+    let how = follow_text(mut st, mut r, live, .Some(dir.clone()))?
+    let same = state.with { n =>
+        loop (i: u64 = 0) {
+            if i == n.len { break true }
+            if !std.bytes.eq(st.ix.raw_block(i.to_u32()), n.blocks[i]) { break false }
+            continue(i + 1)
+        }
+    }
+    let given = state.with { n => n.given }
+    "$how $same $given"
+}
+
+test "missing blocks are read from bitcoind's files, or asked for" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs, std.tasks.PoolTasks } {
+        let blocks = long_chain(1300)
+        put_blocks("/good", blocks, 200, TEST_MASK)?
+        put_blocks("/part", blocks, 200, TEST_MASK)?
+        std.sys.Fs.remove(node_file_path("/part", 2))?
+        // One block has another transaction than its header says, with the same header.
+        let wrong = blocks.clone()
+        let n = wrong[700].len()
+        wrong[700][n - 7] = 0x62
+        put_blocks("/wrong", wrong, 200, TEST_MASK)?
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
+        let listener = std.os.into_raw(move l)
+        let state = std.sync.Mutex.new(FakeNode { blocks: blocks, len: 1300, refusals: 0, given: 0, quit: false })
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let seen: Vec<str> = []
+        scope {
+            let fake = fork { run_fake(listener, state) }
+            for dir in ["/good", "/part", "/wrong", "/none"] {
+                seen.push(try { import_text(addr, state, "/ix$dir", dir)? } catch { _ => "failed" })
+            }
+            state.with { n => n.quit = true }
+            // Wakes `accept`, should the fake wait there.
+            try { std.sys.Net.close_quiet(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => () }
+            std.tasks.Task.join_ok(move fake)
+        }
+        // The last 100 are always asked for.
+        assert seen[0] == "ok true 100"
+        assert seen[1] == "ok true 700"
+        assert seen[2] == "ok true 1300"
+        assert seen[3] == "ok true 1300"
     }
 }
 
@@ -189,7 +250,7 @@ test "a bitcoind of another network is refused" {
         let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
         let listener = std.os.into_raw(move l)
-        let state = std.sync.Mutex.new(FakeNode { blocks: long_chain(3), len: 3, refusals: 0, quit: false })
+        let state = std.sync.Mutex.new(FakeNode { blocks: long_chain(3), len: 3, refusals: 0, given: 0, quit: false })
         defer { let _ = std.sync.Mutex.into_inner(move state) }
         let seen: Vec<str> = []
         scope {

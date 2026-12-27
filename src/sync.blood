@@ -25,6 +25,9 @@ const TIP_BATCH_BYTES: u64 = 16777216
 const FETCH_BYTES: u64 = 4194304
 const FETCH_BLOCKS: u32 = 500
 
+/// With this many blocks missing they are read from bitcoind's files, if those can be read.
+const MANY_BLOCKS: u32 = 1000
+
 /// How many transactions one request to bitcoind asks for.
 const FETCH_TXS: u64 = 250
 
@@ -146,8 +149,40 @@ fn common_blocks(st: Store, mut r: Rpc, count: u32) -> u32 needs { std.sys.Fs, s
     n
 }
 
+/// Looks for the blocks from height `from` to `end` in bitcoind's files in the folder `dir`. `None`
+/// when they aren't there.
+fn look_for_blocks(dir: str, tip: [u8; 32], from: u32, end: u32) -> Option<NodeFiles> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let why = try {
+        let f = find_blocks(dir, tip, from, end)?
+        if f.has(end - 1) {
+            if f.from > from { std.sys.Stdio.eprintln("asking bitcoind for the blocks below height ${f.from}: not all of them are in the files in $dir") }
+            return .Some(f)
+        }
+        "the blocks are not in the files in $dir"
+    } catch { std.sys.IoError { kind, path } => "${kind.message()} $path" }
+    std.sys.Stdio.eprintln("asking bitcoind for every block, which is slower than reading its files: $why (see --blocks-dir)")
+    .None
+}
+
+/// Indexes some blocks from height `from` on, read from bitcoind's files. False, with nothing
+/// changed, when the files hold something else than those blocks.
+fn append_from(mut st: Store, f: NodeFiles, from: u32) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let .Some(batch) = f.read(from, DEEP_BATCH_BYTES) else { return false }
+    let prev: [u8; 32] = if from == 0 { [0; 32] } else { st.ix.block(from - 1).hash }
+    if !std.bytes.eq(batch.raw.view_of()[4..36], prev) { return false }
+    try {
+        st.append(batch)?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
+        // When it wasn't the files, bitcoind's own answer leads to the same failure.
+        _ => false,
+    }
+}
+
 /// Brings the index to bitcoind's best chain, and publishes it. False when it was there already.
-pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { RpcError, std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+/// `blocks_dir` is the folder with bitcoind's block files; without one it is asked for every block.
+pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { RpcError, std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     let have = st.ix.height_count()
     let best = r.call("getbestblockhash", "[]")?
     let best_hash = rpc_hash(rpc_result(std.json.Cursor.new(best.view_of()))?)?
@@ -173,35 +208,57 @@ pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) -> bool n
     let from_tx = if pending { 0 } else { st.ix.tx_count() }
     let step: u32 = 1
     let shown = st.ix.height_count()
+    let files: Option<NodeFiles> = .None
+    if blocks_dir is .Some(dir) {
+        let end = if count > REORG_BLOCKS { count - REORG_BLOCKS } else { 0 }
+        if common + MANY_BLOCKS < end { files = look_for_blocks(dir, r.hash_at(end - 1)?, common, end) }
+    }
     loop {
         let from = st.ix.height_count()
         if from >= count { break }
         // Blocks near the tip don't share a segment with deeper ones.
         let deep = from + REORG_BLOCKS < count
         let end = if deep { count - REORG_BLOCKS } else { count }
-        let limit = if deep { DEEP_BATCH_BYTES } else { TIP_BATCH_BYTES }
-        let batch = Batch.new(from)
-        let prev: [u8; 32] = if from == 0 { [0; 32] } else { st.ix.block(from - 1).hash }
-        let at = from
         let whole = true
-        while whole && at < end && batch.raw.len() < limit {
-            let to = if at + step < end { at + step } else { end }
-            let before = batch.raw.len()
-            whole = fetch_blocks(mut r, mut batch, mut prev, at, to)?
-            let got = batch.raw.len() - before
-            if got > FETCH_BYTES && step > 1 { step = step / 2 } else if got < FETCH_BYTES / 2 && step < FETCH_BLOCKS { step = step * 2 }
-            at = to
-        }
-        if batch.blocks.len() > 0 {
-            st.append(batch)?
-            // Half of a reorganization is never shown. A chain that stays shorter is shown by the
-            // next round.
-            if st.ix.height_count() >= have {
-                publish(mut st, live, from_tx)
-                from_tx = st.ix.tx_count()
-                // Near the tip that can wait until everyone has the new block.
-                if deep { merge_all(mut st, live)? }
+        let done = false
+        let broken = false
+        if files is .Some(f) {
+            // Blocks that the files don't have can only be the lowest ones.
+            if from < f.from && f.from < end { end = f.from }
+            if f.has(from) {
+                done = append_from(mut st, f, from)?
+                broken = !done
             }
+        }
+        if broken {
+            std.sys.Stdio.eprintln("asking bitcoind for the blocks from height $from on: its files have something else there")
+            files = .None
+        }
+        if !done {
+            let limit = if deep { DEEP_BATCH_BYTES } else { TIP_BATCH_BYTES }
+            let batch = Batch.new(from)
+            let prev: [u8; 32] = if from == 0 { [0; 32] } else { st.ix.block(from - 1).hash }
+            let at = from
+            while whole && at < end && batch.raw.len() < limit {
+                let to = if at + step < end { at + step } else { end }
+                let before = batch.raw.len()
+                whole = fetch_blocks(mut r, mut batch, mut prev, at, to)?
+                let got = batch.raw.len() - before
+                if got > FETCH_BYTES && step > 1 { step = step / 2 } else if got < FETCH_BYTES / 2 && step < FETCH_BLOCKS { step = step * 2 }
+                at = to
+            }
+            if batch.blocks.len() > 0 {
+                st.append(batch)?
+                done = true
+            }
+        }
+        // Half of a reorganization is never shown. A chain that stays shorter is shown by the next
+        // round.
+        if done && st.ix.height_count() >= have {
+            publish(mut st, live, from_tx)
+            from_tx = st.ix.tx_count()
+            // Near the tip that can wait until everyone has the new block.
+            if deep { merge_all(mut st, live)? }
         }
         // The next round finds out what changed.
         if !whole { break }

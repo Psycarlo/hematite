@@ -45,13 +45,13 @@ fn wait_for_bitcoind(mut r: Rpc, net: Network) needs { std.sys.Fs, std.sys.Net, 
 /// Brings the index and the mempool up to date once. False when bitcoind can't be asked.
 /// Anything wrong with the index itself is a failure: the next start picks up from what is
 /// safely on disk.
-fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
     try {
         // What the last round left to merge, unless some of a reorganization is still missing.
         if live.with({ l => l.cat.version == st.cat.version }) { merge_all(mut st, live)? }
         // Until both are from the same moment.
         loop {
-            while catch_up(mut st, mut r, live)? {}
+            while catch_up(mut st, mut r, live, blocks_dir)? {}
             if sync_pool(st, mut r, live, std.sys.Clock.now())? { break }
         }
         refresh_fees(mut r, live, std.sys.Clock.now())?
@@ -163,7 +163,7 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     let bell: std.sync.Channel<bool> = std.sync.Channel.new(1)
     defer { std.sync.Channel.close_drain(move bell) { move _b => () } }
     let shown = ""
-    while !follow_chain(mut st, mut r, live, mut shown)? { std.sys.Clock.sleep(std.time.seconds(1)) }
+    while !follow_chain(mut st, mut r, live, o.blocks_dir, mut shown)? { std.sys.Clock.sleep(std.time.seconds(1)) }
     let (most, talks) = conns_per_thread(files, o.threads)
     let rest = open_listener(o.http_addr)?
     let electrum = open_listener(o.electrum_addr)?
@@ -180,7 +180,7 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
         let told: (u64, u64) = (0, 0)
         while failed is .None {
             let from = std.sys.Clock.now()
-            try { follow_chain(mut st, mut r, live, mut shown)? } catch {
+            try { follow_chain(mut st, mut r, live, o.blocks_dir, mut shown)? } catch {
                 std.sys.IoError { kind, path } => {
                     failed = .Some("${kind.message()} $path")
                     false

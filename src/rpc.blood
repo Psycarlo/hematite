@@ -188,6 +188,8 @@ fn read_response(f: std.os.Fd, fd: i32) -> std.bytes.Bytes needs { std.sys.Net, 
 
 pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
 /// The first place at or after `from` where `needle` is.
 pub fn find_bytes(raw: [u8], needle: [u8], from: u64) -> Option<u64> {
     let i = from
