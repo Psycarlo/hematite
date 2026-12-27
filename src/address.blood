@@ -97,16 +97,15 @@ fn index_of(alphabet: [u8], c: u8) -> Option<u64> {
 const BECH32_ONE: u32 = 1
 const BECH32M_ONE: u32 = 0x2bc830a3
 
-fn polymod_step(sum: u32, value: u8) -> u32 {
-    let top = sum >> 25
-    let next = ((sum & 0x1ffffff) << 5) ^ value.to_u32()
-    if top & 1 != 0 { next = next ^ 0x3b6a57b2 }
-    if top & 2 != 0 { next = next ^ 0x26508e6d }
-    if top & 4 != 0 { next = next ^ 0x1ea119fa }
-    if top & 8 != 0 { next = next ^ 0x3d4233dd }
-    if top & 16 != 0 { next = next ^ 0x2a1462b3 }
-    next
-}
+/// What the five bits that leave the sum add to it.
+const POLYMOD: [u32; 32] = [
+    0x00000000, 0x3b6a57b2, 0x26508e6d, 0x1d3ad9df, 0x1ea119fa, 0x25cb4e48, 0x38f19797, 0x039bc025,
+    0x3d4233dd, 0x0628646f, 0x1b12bdb0, 0x2078ea02, 0x23e32a27, 0x18897d95, 0x05b3a44a, 0x3ed9f3f8,
+    0x2a1462b3, 0x117e3501, 0x0c44ecde, 0x372ebb6c, 0x34b57b49, 0x0fdf2cfb, 0x12e5f524, 0x298fa296,
+    0x1756516e, 0x2c3c06dc, 0x3106df03, 0x0a6c88b1, 0x09f74894, 0x329d1f26, 0x2fa7c6f9, 0x14cd914b,
+]
+
+fn polymod_step(sum: u32, value: u8) -> u32 { (((sum & 0x1ffffff) << 5) ^ value.to_u32()) ^ POLYMOD[(sum >> 25).to_u64() & 31] }
 
 fn prefix_sum(prefix: [u8]) -> u32 {
     let sum: u32 = 1
@@ -116,9 +115,13 @@ fn prefix_sum(prefix: [u8]) -> u32 {
     sum
 }
 
+/// Appends the address of a witness program, which has 40 bytes at most.
 fn push_segwit(mut out: std.bytes.Bytes, prefix: str, version: u8, program: [u8]) {
-    let words: Vec<u8> = Vec.with_capacity(72)
-    words.push(version)
+    // The version, 64 words of the program and 6 of the checksum.
+    let text: [u8; 71] = [0; 71]
+    text[0] = BECH32[version.to_u64()]
+    let sum = polymod_step(prefix_sum(std.bytes.of_str(prefix)), version)
+    let n: u64 = 1
     let acc: u32 = 0
     let bits: u32 = 0
     for i in 0..program.len {
@@ -126,18 +129,24 @@ fn push_segwit(mut out: std.bytes.Bytes, prefix: str, version: u8, program: [u8]
         bits = bits + 8
         while bits >= 5 {
             bits = bits - 5
-            words.push(((acc >> bits) & 31).to_u8())
+            let word = ((acc >> bits) & 31).to_u8()
+            sum = polymod_step(sum, word)
+            text[n] = BECH32[word.to_u64()]
+            n = n + 1
         }
     }
-    if bits > 0 { words.push(((acc << (5 - bits)) & 31).to_u8()) }
-    let sum = prefix_sum(std.bytes.of_str(prefix))
-    for i in 0..words.len() { sum = polymod_step(sum, words[i]) }
+    if bits > 0 {
+        let word = ((acc << (5 - bits)) & 31).to_u8()
+        sum = polymod_step(sum, word)
+        text[n] = BECH32[word.to_u64()]
+        n = n + 1
+    }
     for _ in 0..6 { sum = polymod_step(sum, 0) }
     sum = sum ^ (if version == 0 { BECH32_ONE } else { BECH32M_ONE })
+    for i in 0..6 { text[n + i] = BECH32[((sum >> (5 * (5 - i)).to_u32()) & 31).to_u64()] }
     out.push_str(prefix)
     out.push_byte('1')
-    for i in 0..words.len() { out.push_byte(BECH32[words[i].to_u64()]) }
-    for i in 0..6 { out.push_byte(BECH32[((sum >> (5 * (5 - i)).to_u32()) & 31).to_u64()]) }
+    out.push_bytes(text[0..n + 6])
 }
 
 /// Appends the address that pays to `script`; false when the script has none.
