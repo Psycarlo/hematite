@@ -293,8 +293,9 @@ fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs 
     if from % CHAIN_PAGE != 0 { fail bad_request("start index must be a multiple of $CHAIN_PAGE") }
     if from >= b.txs.to_u64() { fail bad_request("start index out of range") }
     let to = min_u64(from + CHAIN_PAGE, b.txs.to_u64())
-    let views: Vec<TxView> = []
-    for i in from..to { views.push(w.ix.tx_view(b.first_tx + i.to_u32())?) }
+    let txs: Vec<u32> = []
+    for i in from..to { txs.push(b.first_tx + i.to_u32()) }
+    let views = w.ix.tx_views(txs)?
     w.ix.push_txs(mut out, views, w.site.net)
     .Some(json_reply(out, w.ix.ttl(at)))
 }
@@ -371,7 +372,7 @@ fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Opti
     if !chain { views = pool_views(w.ix, live, key)? }
     if !pool {
         let after: Option<[u8; 32]> = if chain && n == 5 { unhex32(std.bytes.of_str(p[4]), true) } else { .None }
-        for tx in w.ix.history_page(key, after, CHAIN_PAGE) { views.push(w.ix.tx_view(tx)?) }
+        for v in move w.ix.tx_views(w.ix.history_page(key, after, CHAIN_PAGE))? { views.push(move v) }
     }
     w.ix.push_txs(mut out, views, w.site.net)
     .Some(json_reply(out, TTL_SHORT))

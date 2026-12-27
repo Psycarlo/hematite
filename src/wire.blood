@@ -74,24 +74,29 @@ pub fn sha256d(data: [u8]) -> [u8; 32] {
     std.crypto.sha256(once)
 }
 
-const HEX: [u8; 16] = b"0123456789abcdef"
+/// The lowercase hex digit of `n`, which is below 16.
+fn hex_digit(n: u8) -> u8 { if n < 10 { n + '0' } else { n - 10 + 'a' } }
 
 /// Appends `data` as lowercase hex.
 pub fn push_hex(mut out: std.bytes.Bytes, data: [u8]) {
+    let at = out.len()
+    out.resize(at + 2 * data.len, 0)
+    let text = out.slice_mut(at, at + 2 * data.len)
     for i in 0..data.len {
-        let b = data[i]
-        out.push_byte(HEX[(b >> 4).to_u64()])
-        out.push_byte(HEX[(b & 15).to_u64()])
+        text[2 * i] = hex_digit(data[i] >> 4)
+        text[2 * i + 1] = hex_digit(data[i] & 15)
     }
 }
 
 /// Appends a hash the way Bitcoin prints it: bytes reversed, then hex.
 pub fn push_hash(mut out: std.bytes.Bytes, hash: [u8]) {
     let n = hash.len
+    let at = out.len()
+    out.resize(at + 2 * n, 0)
+    let text = out.slice_mut(at, at + 2 * n)
     for i in 0..n {
-        let b = hash[n - 1 - i]
-        out.push_byte(HEX[(b >> 4).to_u64()])
-        out.push_byte(HEX[(b & 15).to_u64()])
+        text[2 * i] = hex_digit(hash[n - 1 - i] >> 4)
+        text[2 * i + 1] = hex_digit(hash[n - 1 - i] & 15)
     }
 }
 

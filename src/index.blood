@@ -331,33 +331,72 @@ pub fn Index.txid(ix: Index, tx: u32) -> [u8; 32] {
     load32(ix.segments[s].table.view_of(), l.tx_row(tx))
 }
 
-/// Where a transaction of the segment file `raw` is: its block file, and the bytes in it.
-fn place_in(raw: [u8], l: Layout, tx: u32) -> (u32, u64, u64) {
+/// Where the raw bytes of a transaction are: the file, from where, to where, and the txid that
+/// they have to have.
+@derive(Copy)
+struct TxPlace { file: u32, from: u64, to: u64, id: [u8; 32] }
+
+/// Where a transaction of the segment file `raw` is.
+fn place_in(raw: [u8], l: Layout, tx: u32) -> TxPlace {
     let b = load_block_row(raw, l.blocks_at + (height_in(raw, l, tx) - l.from).to_u64() * BLOCK_ROW)
     let at = l.tx_row(tx) + 32
     let from = std.bytes.load_u32_le(raw, at).to_u64()
     let to = if tx + 1 < b.first_tx + b.txs { std.bytes.load_u32_le(raw, at + TX_ROW).to_u64() } else { b.size.to_u64() }
-    (b.file, b.at + from, b.at + to)
+    TxPlace { file: b.file, from: b.at + from, to: b.at + to, id: load32(raw, l.tx_row(tx)) }
 }
 
-fn Segment.place(s: Segment, tx: u32) -> (u32, u64, u64) { place_in(s.table.view_of(), s.layout, tx) }
+fn Segment.place(s: Segment, tx: u32) -> TxPlace { place_in(s.table.view_of(), s.layout, tx) }
+
+pub fn Index.place(ix: Index, tx: u32) -> TxPlace {
+    let i = segment_of_tx(ix.segments, tx)
+    ix.segments[i].place(tx)
+}
 
 /// The raw bytes of transaction number `tx`.
-pub fn Index.raw_tx(ix: Index, tx: u32) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
-    let i = segment_of_tx(ix.segments, tx)
-    ix.tx_bytes(ix.segments[i], tx)?
+pub fn Index.raw_tx(ix: Index, tx: u32) -> Vec<u8> needs { std.sys.Fs } fails { Gone } { ix.tx_bytes(ix.place(tx))? }
+
+fn Index.tx_bytes(ix: Index, p: TxPlace) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
+    ix.bytes_at(p.file, p.from, p.to) { raw => is_tx(raw, p.id) }?
 }
 
-fn Index.tx_bytes(ix: Index, s: Segment, tx: u32) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
-    let (file, from, to) = s.place(tx)
-    ix.bytes_at(file, from, to) { raw => is_tx(raw, load32(s.table.view_of(), s.layout.tx_row(tx))) }?
+/// Transactions with no more than `NEAR_BYTES` between them are read at once, up to `RUN_BYTES`
+/// of them.
+const NEAR_BYTES: u64 = 8192
+const RUN_BYTES: u64 = 262144
+
+/// Transactions that are read at once: each is close behind the one before it in the same file.
+struct TxRun { file: u32, from: u64, to: u64, places: Vec<TxPlace> }
+
+fn TxRun.new(p: TxPlace) -> TxRun { TxRun { file: p.file, from: p.from, to: p.to, places: [p] } }
+
+/// Adds a transaction, unless it is not close enough.
+fn TxRun.add(mut r: TxRun, p: TxPlace) -> bool {
+    if p.file != r.file || p.from < r.to || p.from > r.to + NEAR_BYTES || p.to > r.from + RUN_BYTES { return false }
+    r.places.push(p)
+    r.to = p.to
+    true
+}
+
+/// Transaction `i` of the run, in the bytes that were read for it.
+fn TxRun.cut(r: TxRun, raw: [u8], i: u64) -> [u8] from { raw } { raw[r.places[i].from - r.from..r.places[i].to - r.from] }
+
+/// Whether `raw` has the transactions of the run.
+fn TxRun.is_right(r: TxRun, raw: [u8]) -> bool {
+    for i in 0..r.places.len() {
+        if !is_tx(r.cut(raw, i), r.places[i].id) { return false }
+    }
+    true
+}
+
+pub fn Index.run_bytes(ix: Index, r: TxRun) -> Vec<u8> needs { std.sys.Fs } fails { Gone } {
+    ix.bytes_at(r.file, r.from, r.to) { raw => r.is_right(raw) }?
 }
 
 /// The raw bytes of a transaction that a reorganization took out of the chain.
 pub fn Index.orphaned_tx(ix: Index, id: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } {
     for i in 0..ix.orphans.len() {
         if ix.orphans[i].find_tx(id) is .Some(tx) {
-            return try { .Some(ix.tx_bytes(ix.orphans[i], tx)?) } catch { Gone {} => .None }
+            return try { .Some(ix.tx_bytes(ix.orphans[i].place(tx))?) } catch { Gone {} => .None }
         }
     }
     .None
@@ -439,11 +478,6 @@ struct TableView { raw: [u8], layout: Layout }
 @derive(Copy)
 struct FileView { id: u32, raw: [u8] }
 
-/// Where the raw bytes of transaction number `tx` are: the file, from where, to where, and the
-/// txid that they have to have.
-@derive(Copy)
-struct TxPlace { file: u32, from: u64, to: u64, id: [u8; 32] }
-
 fn tx_place(tables: Vec<TableView>, tx: u32) -> TxPlace {
     let lo: u64 = 0
     let hi = tables.len()
@@ -451,9 +485,7 @@ fn tx_place(tables: Vec<TableView>, tx: u32) -> TxPlace {
         let mid = (lo + hi) / 2
         if tables[mid].layout.first_tx <= tx { lo = mid } else { hi = mid }
     }
-    let t = tables[lo]
-    let (file, from, to) = place_in(t.raw, t.layout, tx)
-    TxPlace { file: file, from: from, to: to, id: load32(t.raw, t.layout.tx_row(tx)) }
+    place_in(tables[lo].raw, tables[lo].layout, tx)
 }
 
 /// The bytes of the index's own block file `id`.

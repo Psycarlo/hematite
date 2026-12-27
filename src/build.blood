@@ -330,11 +330,6 @@ fn Index.find_spent(ix: Index, raw: [u8], open: Vec<Vec<OpenInput>>) -> Vec<Vec<
 /// Outputs that one thread reads. Each may be a page from the disk.
 const OUTPUTS_EACH: u64 = 64
 
-/// Transactions with no more than `NEAR_BYTES` between them are read from bitcoind's files at once,
-/// up to `RUN_BYTES` of them.
-const NEAR_BYTES: u64 = 8192
-const RUN_BYTES: u64 = 262144
-
 /// The spends that one thread looked up, and what they change.
 struct SpentShare { changes: Vec<ScriptChange>, missing: Option<u32>, gone: bool }
 
@@ -376,25 +371,12 @@ fn SpentShare.read(mut s: SpentShare, spends: [SpendRow], tables: Vec<TableView>
             i = next
             continue
         }
-        // The transactions that are close behind it in the same file.
-        let run: Vec<TxPlace> = [p]
-        let to = p.to
+        let run = TxRun.new(p)
         let k = same_tx(spends, i)
-        while k < spends.len {
-            let q = tx_place(tables, (spends[k].key >> 32).to_u32())
-            if q.file != p.file || q.from < to || q.from > to + NEAR_BYTES || q.to > p.from + RUN_BYTES { break }
-            run.push(q)
-            to = q.to
-            k = same_tx(spends, k)
-        }
-        let raw = node.fetch(p.file ^ NODE_BIT, p.from, to) { raw =>
-            for r in run {
-                if !is_tx(raw[r.from - p.from..r.to - p.from], r.id) { return false }
-            }
-            true
-        }?
-        for r in run {
-            let .Some(next) = s.note(spends, i, raw[r.from - p.from..r.to - p.from]) else { return }
+        while k < spends.len && run.add(tx_place(tables, (spends[k].key >> 32).to_u32())) { k = same_tx(spends, k) }
+        let raw = node.fetch(p.file ^ NODE_BIT, run.from, run.to) { raw => run.is_right(raw) }?
+        for n in 0..run.places.len() {
+            let .Some(next) = s.note(spends, i, run.cut(raw, n)) else { return }
             i = next
         }
     }
