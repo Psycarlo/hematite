@@ -392,9 +392,10 @@ test "a transaction can be read when one that it spends from can't" {
     }
 }
 
-/// How starts end with an index of blocks 0 to 149 when bitcoind has 160: with the right folder,
-/// with a wrong one, when a block that has to be read is damaged, and when bitcoind has other
-/// blocks from 30 on.
+/// How starts end when bitcoind has 1310 blocks: with an index of the first 150 and the right
+/// folder, a wrong one, and one where a block that has to be read is damaged; and with an index of
+/// 1200 that are others from 290 on, when the rest is where it was, and when it is not. Then how
+/// many blocks the index has, and how many of them only bitcoind has.
 priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone, RpcError } {
     let r = Rpc.new(addr, .Given { text: "a:b" })
     defer { r.disconnect() }
@@ -403,36 +404,37 @@ priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>) -> Vec<str> 
     wrong[149][n] = wrong[149][n] ^ 1
     put_blocks("/right", blocks, 25, TEST_MASK)?
     put_blocks("/damaged", wrong, 25, TEST_MASK)?
+    put_blocks("/moved", blocks, 33, TEST_MASK >> 3)?
     let seen: Vec<str> = []
-    let other = spending_chain(30)
-    for i in 30u32..150 { other.push(make_block(i, hash_in(other, i.to_u64() - 1), [make_coinbase(i + 1000, 50, 0x61)])) }
-    for dir in ["right", "none", "damaged", "replaced"] {
-        let old = if dir == "replaced" { other.clone() } else { blocks.clone() }
+    let other = spending_chain(290)
+    for i in 290u32..1200 { other.push(make_block(i, hash_in(other, i.to_u64() - 1), [make_coinbase(i + 5000, 50, 0x61)])) }
+    for (dir, n) in [("/right", 150u32), ("/none", 150), ("/damaged", 150), ("/right", 1200), ("/moved", 1200)] {
+        let old = if n == 1200 { other.clone() } else { blocks.clone() }
         put_blocks("/n", old, 25, TEST_MASK)?
+        let ix = "/ix$dir$n"
         {
-            let st = open_store("/ix-$dir", some_node("/n"))?
+            let st = open_store(ix, some_node("/n"))?
             defer { st.close() }
-            add_some(mut st, old, 0, 150, 50, .Some("/n"))?
+            add_some(mut st, old, 0, n, 150, .Some("/n"))?
         }
-        let now = if dir == "replaced" { "/right" } else { "/$dir" }
-        let st = open_store("/ix-$dir", some_node(now))?
+        let st = open_store(ix, some_node(dir))?
         defer { st.close() }
         let live = std.sync.Mutex.new(Live.new(st.cat)?)
         defer { let _ = std.sync.Mutex.into_inner(move live) }
         let shown = ""
-        let good = start_up(mut st, mut r, live, .Some(now), mut shown)?
-        seen.push("$good ${st.ix.height_count()}")
+        let good = start_up(mut st, mut r, live, .Some(dir.clone()), mut shown)?
+        seen.push("$good ${st.ix.height_count()} ${referred(st.ix)}")
     }
     seen
 }
 
-test "a start ends when blocks of the index can't be read" {
+test "a start finds what it needs in bitcoind's files, or ends" {
     provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs, std.tasks.PoolTasks } {
-        let blocks = spending_chain(160)
+        let blocks = spending_chain(1310)
         let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
         let listener = std.os.into_raw(move l)
-        let state = std.sync.Mutex.new(FakeNode { blocks: blocks.clone(), len: 160, refusals: 0, given: 0, quit: false })
+        let state = std.sync.Mutex.new(FakeNode { blocks: blocks.clone(), len: 1310, refusals: 0, given: 0, quit: false })
         defer { let _ = std.sync.Mutex.into_inner(move state) }
         let seen: Vec<str> = []
         scope {
@@ -443,10 +445,11 @@ test "a start ends when blocks of the index can't be read" {
             try { std.sys.Net.close_quiet(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => () }
             std.tasks.Task.join_ok(move fake)
         }
-        assert seen.len() == 4
-        assert seen[0] == "true 160"
-        assert seen[1] == "false 150"
-        assert seen[2] == "false 150"
-        assert seen[3] == "true 160"
+        assert seen.len() == 5
+        assert seen[0] == "true 1310 1210"
+        assert seen[1] == "false 150 150"
+        assert seen[2] == "false 150 150"
+        assert seen[3] == "true 1310 1210"
+        assert seen[4] == "true 1310 1210"
     }
 }
