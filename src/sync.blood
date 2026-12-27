@@ -18,6 +18,8 @@ pub struct Live {
     mend_at: u64,
     /// Whether every block was in them when it last did.
     complete: Option<bool>,
+    /// From when on it does so even if the files look as they did then.
+    search_at: u64,
 }
 
 /// Notes that something was not in bitcoind's files where the index with this version says it is.
@@ -51,7 +53,7 @@ const FETCH_TXS: u64 = 250
 const OUT_OF_RANGE: i64 = -8
 
 pub fn Live.new(cat: Catalog) -> Live needs { std.sys.Random } fails { std.sys.IoError } {
-    Live { cat: cat.clone_of(), pool: Mempool.new()?, walks: Walks.new()?, fees: [], fees_at: 0, relay_fee: 1.0, lost: 0, mend_at: 0, complete: .None }
+    Live { cat: cat.clone_of(), pool: Mempool.new()?, walks: Walks.new()?, fees: [], fees_at: 0, relay_fee: 1.0, lost: 0, mend_at: 0, complete: .None, search_at: 0 }
 }
 
 fn bad_answer() -> RpcError { RpcError.Down { message: "bitcoind's answer has an unexpected form" } }
@@ -292,6 +294,9 @@ pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_di
 /// How long to wait before looking through bitcoind's files again when that didn't help.
 const MEND_PAUSE_NS: u64 = 600000000000
 
+/// The same when every block was found and the files look unchanged: six hours.
+const SEARCH_PAUSE_NS: u64 = 21600000000000
+
 const DAMAGED: str = "the blocks are where they should be in bitcoind's files, but something there can't be read or is damaged, and requests for it fail"
 
 /// When something was not in bitcoind's files where the index says it is, finds out where its
@@ -299,9 +304,9 @@ const DAMAGED: str = "the blocks are where they should be in bitcoind's files, b
 /// again, or when its folder is a copy of another node's.
 pub fn mend(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { RpcError, std.sys.IoError, Corrupt } {
     let now = std.sys.Clock.now()
-    let (due, whole, complete) = live.with { l => (l.is_lost() && now >= l.mend_at, l.cat.version == st.cat.version, l.complete == .Some(true)) }
+    let (due, whole, complete) = live.with { l => (l.is_lost() && now >= l.mend_at, l.cat.version == st.cat.version, l.complete == .Some(true) && now < l.search_at) }
     if !due { return }
-    // Every block was there, and the files are still the same.
+    // Every block was there a short time ago, and the files look the same.
     if complete && st.looks_right() {
         std.sys.Stdio.eprintln(DAMAGED)
         live.with { l =>
@@ -330,6 +335,7 @@ pub fn mend(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>) needs { std.s
     let then = std.sys.Clock.now()
     live.with { l =>
         l.complete = .Some(all)
+        l.search_at = then + SEARCH_PAUSE_NS
         if !all { l.lose(l.cat.version) }
         if !all || !changed { l.mend_at = then + MEND_PAUSE_NS }
     }

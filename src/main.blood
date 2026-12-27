@@ -90,7 +90,8 @@ fn start_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: O
     }
     // What is still lost now was looked for, unless bitcoind had less blocks just before.
     if live.with({ l => l.is_lost() }) { follow_chain(mut st, mut r, live, blocks_dir, mut shown)? }
-    !live.with { l => l.is_lost() || l.is_hopeless() }
+    // A reorganization can have replaced the blocks that weren't found.
+    !live.with { l => l.is_lost() || l.is_hopeless() } || st.agrees(st.find_referred())
 }
 
 /// How long to leave bitcoind alone after a round of `follow_chain` that took `took`, in

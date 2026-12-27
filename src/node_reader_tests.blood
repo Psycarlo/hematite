@@ -261,6 +261,24 @@ priv fn moving_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>) -> Vec<str>
     seen.push(look)
     let (good, txs) = right_ones(w.ix, blocks)
     seen.push("$good $txs")
+
+    // Block 20 is damaged, and bitcoind has a good copy of it later: found, but not right away.
+    let wrong = blocks.clone()
+    let n = wrong[20].len()
+    wrong[20][n - 7] = wrong[20][n - 7] ^ 1
+    put_blocks("/n", wrong, 33, TEST_MASK >> 5)?
+    for again in [false, false, true] {
+        live.with { l =>
+            l.lose(l.cat.version)
+            l.mend_at = 0
+            if again { l.search_at = 0 }
+        }
+        mend(mut st, mut r, live)?
+        let (good, txs) = right_ones(st.ix, blocks)
+        seen.push("$good $txs")
+        if wrong.len() == 100 { wrong.push(blocks[20].clone()) }
+        put_blocks("/n", wrong, 33, TEST_MASK >> 5)?
+    }
     seen
 }
 
@@ -281,7 +299,7 @@ test "the index is corrected after bitcoind wrote its files again" {
             try { std.sys.Net.close_quiet(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => () }
             std.tasks.Task.join_ok(move fake)
         }
-        assert seen.len() == 9
+        assert seen.len() == 12
         assert seen[0] == "200 false"
         assert seen[1] == "3"
         assert seen[2] == "true 0 true"
@@ -291,6 +309,8 @@ test "the index is corrected after bitcoind wrote its files again" {
         assert seen[6] == "5 false 200"
         assert seen[7] == "true 1 false"
         assert seen[8] == "100 198"
+        assert seen[9] == "99 197" && seen[10] == "99 197"
+        assert seen[11] == "100 198"
     }
 }
 
@@ -373,7 +393,8 @@ test "a transaction can be read when one that it spends from can't" {
 }
 
 /// How starts end with an index of blocks 0 to 149 when bitcoind has 160: with the right folder,
-/// with a wrong one, and when a block that has to be read is damaged.
+/// with a wrong one, when a block that has to be read is damaged, and when bitcoind has other
+/// blocks from 30 on.
 priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone, RpcError } {
     let r = Rpc.new(addr, .Given { text: "a:b" })
     defer { r.disconnect() }
@@ -383,19 +404,23 @@ priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>) -> Vec<str> 
     put_blocks("/right", blocks, 25, TEST_MASK)?
     put_blocks("/damaged", wrong, 25, TEST_MASK)?
     let seen: Vec<str> = []
-    for dir in ["right", "none", "damaged"] {
-        put_blocks("/n", blocks, 25, TEST_MASK)?
+    let other = spending_chain(30)
+    for i in 30u32..150 { other.push(make_block(i, hash_in(other, i.to_u64() - 1), [make_coinbase(i + 1000, 50, 0x61)])) }
+    for dir in ["right", "none", "damaged", "replaced"] {
+        let old = if dir == "replaced" { other.clone() } else { blocks.clone() }
+        put_blocks("/n", old, 25, TEST_MASK)?
         {
             let st = open_store("/ix-$dir", some_node("/n"))?
             defer { st.close() }
-            add_some(mut st, blocks, 0, 150, 50, .Some("/n"))?
+            add_some(mut st, old, 0, 150, 50, .Some("/n"))?
         }
-        let st = open_store("/ix-$dir", some_node("/$dir"))?
+        let now = if dir == "replaced" { "/right" } else { "/$dir" }
+        let st = open_store("/ix-$dir", some_node(now))?
         defer { st.close() }
         let live = std.sync.Mutex.new(Live.new(st.cat)?)
         defer { let _ = std.sync.Mutex.into_inner(move live) }
         let shown = ""
-        let good = start_up(mut st, mut r, live, .Some("/$dir"), mut shown)?
+        let good = start_up(mut st, mut r, live, .Some(now), mut shown)?
         seen.push("$good ${st.ix.height_count()}")
     }
     seen
@@ -418,9 +443,10 @@ test "a start ends when blocks of the index can't be read" {
             try { std.sys.Net.close_quiet(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => () }
             std.tasks.Task.join_ok(move fake)
         }
-        assert seen.len() == 3
+        assert seen.len() == 4
         assert seen[0] == "true 160"
         assert seen[1] == "false 150"
         assert seen[2] == "false 150"
+        assert seen[3] == "true 160"
     }
 }
