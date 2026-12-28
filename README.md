@@ -14,7 +14,7 @@ Hematite reads blocks from Bitcoin Core, keeps its own index and serves wallets 
 
 ### Requirements
 
-- [Blood](https://github.com/anomalyco/blood) 0.0.23
+- [Blood](https://github.com/anomalyco/blood) 0.0.26
 - Clang 16 or newer, which Blood builds with, and on Linux also LLD (`sudo apt install clang lld`)
 - [Bitcoin Core](https://bitcoincore.org), not pruned (`txindex` is not needed)
 - For mainnet, about 400 GB of fast disk on top of Bitcoin Core's own data. This is an estimate, because Hematite has not indexed the full chain yet.
