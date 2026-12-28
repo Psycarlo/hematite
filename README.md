@@ -133,3 +133,7 @@ What to expect:
 blood check
 blood test
 ```
+
+## License
+
+[MIT](LICENSE)
