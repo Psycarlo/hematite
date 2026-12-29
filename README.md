@@ -53,6 +53,8 @@ Put a proxy such as nginx or HAProxy in front for TLS and limits per IP address,
 
 ## Benchmark
 
+> For full Bitcoin mainnet benchmark methodology, hardware sizing, reproduction steps, checklist, and result tracking against `electrs` (Blockstream & romanz), `Fulcrum`, `rbitcoin`, and `ElectrumX`, see [BENCHMARK.md](BENCHMARK.md).
+
 Compared with [Blockstream's electrs](https://github.com/Blockstream/electrs) (`ef44179`) on the same machine and the same chain.
 
 | | electrs | Hematite |
