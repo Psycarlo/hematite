@@ -21,6 +21,12 @@ Hematite reads blocks from Bitcoin Core, keeps its own index and serves wallets 
 
 Hematite keeps no copy of old blocks. It reads them from Bitcoin Core's `blocks` folder, which only Bitcoin Core's own user can read, so run both on the same machine and as the same user, and leave the files in place. If Hematite can't read that folder, or with `--jsonrpc-import`, it keeps its own copy instead, which takes about 800 GB more.
 
+### Optional spent-output reads
+
+By default, Hematite reads older transactions to find the value and script of each output spent from an earlier batch. To avoid these random reads, enable `rest=1` on a trusted Bitcoin Core 30.0+ node and run Hematite with `--spenttxouts`. Keep Core's REST interface private. It has no authentication.
+
+The flag works with block files and `--jsonrpc-import`. Hematite checks the REST endpoint at startup using the genesis block. It then requests spent outputs once per block, except for the first batch and blocks that contain only a coinbase transaction. If Core lacks undo data for a block still on the active chain, Hematite stops before publishing the batch. Restart without the flag to use historical reads.
+
 ### 1. Build
 
 ```bash

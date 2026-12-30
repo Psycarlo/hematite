@@ -10,8 +10,30 @@ const MAX_PAUSE_NS: u64 = 5000000000
 /// How many threads talk to bitcoind for the clients.
 const HELPERS: u64 = 2
 
+fn Rpc.probe_spenttxouts(mut r: Rpc) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { BadOption, RpcError } {
+    let genesis = hash_text(r.hash_at(0)?)
+    let problem = try {
+        let reply = r.request("", .Some(genesis))?
+        if std.bytes.eq(reply.view_of(), [1, 0]) {
+            r.spenttxouts = true
+            std.sys.Stdio.eprintln("sync: Core REST spenttxouts enabled")
+            return
+        }
+        "expected genesis bytes 01 00"
+    } catch {
+        RpcError.Refused { code: _, message } => message,
+        _ => ?,
+    }
+    let version = try {
+        let body = r.call("getnetworkinfo", "[]")?
+        rpc_result(std.json.Cursor.new(body.view_of()))?.field("version")?.as_u64()?
+    } catch { _ => 0u64 }
+    let hint = if version > 0 && version < 300000 { "upgrade to Bitcoin Core 30+" } else { "check that Core has rest=1 on a private interface" }
+    fail BadOption.Wrong { message: "--spenttxouts probe failed: $problem; $hint or omit --spenttxouts" }
+}
+
 /// Waits for bitcoind to answer, and checks that it is one that can be used.
-fn wait_for_bitcoind(mut r: Rpc, net: Network) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { BadOption } {
+fn wait_for_bitcoind(mut r: Rpc, net: Network, spenttxouts: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { BadOption } {
     let shown = ""
     loop {
         let state = try {
@@ -28,7 +50,10 @@ fn wait_for_bitcoind(mut r: Rpc, net: Network) needs { std.sys.Fs, std.sys.Net, 
             let blocks = info.field("blocks")?.as_u64()?
             let headers = info.field("headers")?.as_u64()?
             // A regtest chain counts as unfinished when its blocks are old.
-            if blocks == headers && (net == .Regtest || !info.field("initialblockdownload")?.as_bool()?) { return }
+            if blocks == headers && (net == .Regtest || !info.field("initialblockdownload")?.as_bool()?) {
+                if spenttxouts { r.probe_spenttxouts()? }
+                return
+            }
             "bitcoind is still syncing: $blocks of $headers blocks"
         } catch {
             RpcError.Down { message } => message,
@@ -46,7 +71,7 @@ fn wait_for_bitcoind(mut r: Rpc, net: Network) needs { std.sys.Fs, std.sys.Net, 
 /// Anything wrong with the index itself is a failure: the next start picks up from what is
 /// safely on disk. Blocks that are not where they were in bitcoind's files are looked for in the
 /// next round.
-fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, SpentOutputsUnavailable } {
     try {
         mend(mut st, mut r, live)?
         // What the last round left to merge, unless some of a reorganization is still missing.
@@ -81,7 +106,7 @@ fn follow_chain(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_di
 
 /// Goes on with `follow_chain` until everything is up to date for the first time. False when blocks
 /// that the index has no copy of are missing from bitcoind's files.
-fn start_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+fn start_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>, mut shown: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, SpentOutputsUnavailable } {
     if !st.looks_right() { live.with { l => l.lose(l.cat.version) } }
     while !follow_chain(mut st, mut r, live, blocks_dir, mut shown)? {
         // Another round would end like this one.
@@ -151,7 +176,7 @@ fn run_watcher(o: Options, login: Login, bell: std.sync.Channel<bool>) needs { s
 }
 
 /// Runs until something fails that a restart has to fix.
-fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { BadOption, std.sys.IoError, Corrupt, Truncated, MissingOutput } {
+fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { BadOption, std.sys.IoError, Corrupt, Truncated, MissingOutput, SpentOutputsUnavailable } {
     let login: Login = match o.cookie {
         .Some(text) => .Given { text: text.clone() },
         .None => .File { path: "${o.daemon_dir}/.cookie" },
@@ -169,7 +194,7 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     close_raw(open_listener(o.electrum_addr)?)
     close_raw(open_listener(o.monitoring_addr)?)
     let r = Rpc.new(o.daemon_addr, login)
-    wait_for_bitcoind(mut r, o.net)?
+    wait_for_bitcoind(mut r, o.net, o.spenttxouts)?
     let node = NodeDir { path: o.blocks_dir.clone(), open: node_files_each(files, o.threads) }
     let st = open_store(o.db_dir, node)?
     defer { st.close() }
@@ -213,6 +238,10 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
         while failed is .None {
             let from = std.sys.Clock.now()
             try { follow_chain(mut st, mut r, live, o.blocks_dir, mut shown)? } catch {
+                SpentOutputsUnavailable { message } => {
+                    failed = .Some(message)
+                    false
+                },
                 std.sys.IoError { kind, path } => {
                     failed = .Some("${kind.message()} $path")
                     false
@@ -251,6 +280,10 @@ pub fn main() -> u8 {
             run(o, raise_open_files())?
             0u8
         } catch {
+            SpentOutputsUnavailable { message } => {
+                std.sys.Stdio.eprintln("hematite: $message")
+                1
+            },
             BadOption.Shown { text } => {
                 std.sys.Stdio.write_out(text) ?? ()
                 0
