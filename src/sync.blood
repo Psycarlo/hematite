@@ -183,27 +183,79 @@ fn look_for_blocks(dir: str, tip: [u8; 32], from: u32, end: u32) -> Option<NodeF
     .None
 }
 
+fn Batch.fetch_undo(mut batch: Batch, mut r: Rpc) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { RpcError } {
+    let raw = batch.raw.view_of()
+    for b in batch.blocks {
+        if b.size.to_u64() <= HEADER_LEN { fail bad_answer() }
+        if raw[b.at + HEADER_LEN] == 1 {
+            let empty = std.bytes.Bytes.new()
+            empty.push_byte(1)
+            empty.push_byte(0)
+            batch.undo.push(move empty)
+        } else {
+            let hash = hash_text(sha256d(raw[b.at..b.at + HEADER_LEN]))
+            batch.undo.push(r.request("", .Some(hash))?)
+        }
+    }
+}
+
+pub struct SpentOutputsUnavailable { message: str }
+
+fn append_batch(mut st: Store, mut batch: Batch, mut r: Rpc) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, Gone, RpcError, Corrupt, Truncated, MissingOutput, SpentOutputsUnavailable } {
+    let from = batch.from
+    // The first batch has no earlier transactions to look up.
+    if r.spenttxouts && from > 0 {
+        try { batch.fetch_undo(mut r)? } catch {
+            RpcError.Refused { code: _, message } => {
+                let i = batch.undo.len()
+                let height = from + i.to_u32()
+                let at = batch.blocks[i].at
+                let hash = sha256d(batch.raw.view_of()[at..at + HEADER_LEN])
+                if r.hash_at(height)? != hash {
+                    fail RpcError.Down { message: "chain changed while fetching spent outputs" }
+                }
+                fail SpentOutputsUnavailable { message: "--spenttxouts: $message at height $height (${hash_text(hash)}); check rest=1 and undo data" }
+            },
+            _ => ?,
+        }
+        let last = batch.blocks.len() - 1
+        let at = batch.blocks[last].at
+        if r.hash_at(from + last.to_u32())? != sha256d(batch.raw.view_of()[at..at + HEADER_LEN]) {
+            fail RpcError.Down { message: "chain changed while fetching spent outputs" }
+        }
+    }
+    try { st.append(batch)? } catch {
+        Truncated { at } => {
+            if batch.undo.len() > 0 {
+                fail SpentOutputsUnavailable { message: "inconsistent block or spenttxouts data in batch starting at $from" }
+            }
+            fail Truncated { at: at }
+        },
+        _ => ?,
+    }
+}
+
 /// Indexes some blocks from height `from` on, read from bitcoind's files. False, with nothing
 /// changed, when the files hold something else than those blocks.
-fn append_from(mut st: Store, f: NodeFiles, from: u32) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Gone } {
+fn append_from(mut st: Store, f: NodeFiles, from: u32, mut r: Rpc) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, Gone, RpcError, SpentOutputsUnavailable } {
     let .Some(batch) = f.read(from, DEEP_BATCH_BYTES) else { return false }
     let prev: [u8; 32] = if from == 0 { [0; 32] } else { st.ix.block(from - 1).hash }
     if !std.bytes.eq(batch.raw.view_of()[4..36], prev) { return false }
     try {
-        st.append(batch)?
+        append_batch(mut st, mut batch, mut r)?
         true
     } catch {
-        std.sys.IoError { kind, path } => fail std.sys.IoError { kind: kind, path: path },
-        // An older block is not where it was.
-        Gone {} => fail Gone {},
         // When it wasn't the files, bitcoind's own answer leads to the same failure.
-        _ => false,
+        Truncated { .. } => false,
+        Corrupt { .. } => false,
+        MissingOutput { .. } => false,
+        _ => ?,
     }
 }
 
 /// Brings the index to bitcoind's best chain, and publishes it. False when it was there already.
 /// `blocks_dir` is the folder with bitcoind's block files; without one it is asked for every block.
-pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { RpcError, std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone } {
+pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_dir: Option<str>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { RpcError, std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone, SpentOutputsUnavailable } {
     let have = st.ix.height_count()
     let best = r.call("getbestblockhash", "[]")?
     let best_hash = rpc_hash(rpc_result(std.json.Cursor.new(best.view_of()))?)?
@@ -249,7 +301,7 @@ pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_di
             // Blocks that the files don't have can only be the lowest ones.
             if from < f.from && f.from < end { end = f.from }
             if f.has(from) {
-                done = append_from(mut st, f, from)?
+                done = append_from(mut st, f, from, mut r)?
                 broken = !done
             }
         }
@@ -270,8 +322,8 @@ pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_di
                 if got > FETCH_BYTES && step > 1 { step = step / 2 } else if got < FETCH_BYTES / 2 && step < FETCH_BLOCKS { step = step * 2 }
                 at = to
             }
-            if batch.blocks.len() > 0 {
-                st.append(batch)?
+            if whole && batch.blocks.len() > 0 {
+                append_batch(mut st, mut batch, mut r)?
                 done = true
             }
         }

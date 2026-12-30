@@ -288,7 +288,7 @@ test "the index is corrected after bitcoind wrote its files again" {
         let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
         let listener = std.os.into_raw(move l)
-        let state = std.sync.Mutex.new(FakeNode { blocks: blocks.clone(), len: 100, refusals: 0, given: 0, quit: false })
+        let state = std.sync.Mutex.new(FakeNode.new(blocks.clone(), 100))
         defer { let _ = std.sync.Mutex.into_inner(move state) }
         let seen: Vec<str> = []
         scope {
@@ -415,7 +415,7 @@ test "a transaction can be read when one that it spends from can't" {
 /// `/right` has the blocks where they were and `/moved` elsewhere, in `/damaged` block 149 is
 /// damaged, and there is no `/none`. Then how many blocks the index has, how many of them only
 /// bitcoind has, and if they look right.
-priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>, other: Vec<Vec<u8>>, starts: Vec<(str, bool, u32, u32)>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone, RpcError } {
+priv fn start_story(addr: std.sys.SocketAddr, blocks: Vec<Vec<u8>>, other: Vec<Vec<u8>>, starts: Vec<(str, bool, u32, u32)>) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone, RpcError, SpentOutputsUnavailable } {
     let r = Rpc.new(addr, .Given { text: "a:b" })
     defer { r.disconnect() }
     let wrong = blocks.clone()
@@ -450,7 +450,7 @@ priv fn see_starts(blocks: Vec<Vec<u8>>, other: Vec<Vec<u8>>, starts: Vec<(str, 
     let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
     let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
     let listener = std.os.into_raw(move l)
-    let state = std.sync.Mutex.new(FakeNode { blocks: blocks.clone(), len: blocks.len(), refusals: 0, given: 0, quit: false })
+    let state = std.sync.Mutex.new(FakeNode.new(blocks.clone(), blocks.len()))
     defer { let _ = std.sync.Mutex.into_inner(move state) }
     let seen: Vec<str> = []
     scope {
