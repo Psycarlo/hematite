@@ -484,6 +484,146 @@ Use this checklist before and during every benchmark run so no data is lost or i
 
 ---
 
+## 7A. Results: Apple Mac mini (M4 Pro, 48 GB), external NVMe, macOS 26.2 — Hematite and Fulcrum
+
+> One machine, two servers: Hematite and Fulcrum. Every number is from the telemetry and test output in this
+> run's folder; the scripts that produced them are listed at the end. **This was not a lab**: see 7A.6.
+
+### 7A.1 Test Environment & Software Provenance
+
+| Field | Value |
+| --- | --- |
+| **Benchmark Date(s)** | `2026-12-28` to `2026-12-30` (Fulcrum sync 12-28/29; Hematite sync and all query tests 12-30) |
+| **Machine / Model** | Apple Mac mini `Mac16,11` |
+| **CPU** | Apple M4 Pro, 14 cores (10 performance + 4 efficiency) |
+| **RAM** | 48 GB |
+| **Storage & Filesystem** | 8 TB NVMe in an external PCIe enclosure, APFS, not encrypted, 4.7 TB free at the start. Bitcoin Core's data, both indexes and a PostgreSQL tablespace share it |
+| **OS & Kernel** | macOS 26.2 (25C56), Darwin 25.2.0 arm64 |
+| **Bitcoin Core Version & Config** | `32.1` release binary, `txindex=1`, default `dbcache`, `rpcthreads=16`, `rpcworkqueue=128`, `rpcmaxconnections=128`, not pruned, no inbound peers |
+| **Mainnet Tip Height ($H_{\text{target}}$)** | Hematite: `982,240` when it started, serving at `982,282`. Fulcrum: `982,230` |
+
+| Implementation | Repo / Fork | Git Commit | Compiler / Runtime | Build Flags | Key Runtime Flags |
+| --- | --- | --- | --- | --- | --- |
+| **Hematite** | `Psycarlo/hematite` | `5b65871e` (binary sha256 `f5e736ab…bb184`) | Blood `0.0.26` (#26b18274) + Apple clang `17.0.0` | `blood build` | `--http-threads 4 --utxos-limit 100000 --electrum-txs-limit 100000`; block files read through a read-only grant, as its own account, inside a macOS sandbox |
+| **Fulcrum** | `cculianu/Fulcrum` | `v2.1.4` (`02e22da`) + a local one-request-per-connection patch (see 7A.6) | Apple clang `17.0.0`, Qt `6.10.3` | release | `db_mem=8192` for the sync, `2048` after; `bitcoind_clients=4`; no ZMQ (polls every 2 s); `max_history=25000000` |
+
+### 7A.2 Initial Blockchain Sync (IBD), Resources & Storage (Metrics 1–5)
+
+| Metric | Hematite | Fulcrum |
+| --- | ---: | ---: |
+| **Total IBD Wall Time** | `6:25:03` (23,104 s), one run | `29:26:35` (105,995 s), one run |
+| **Total IBD CPU Time** | `23,682 s` (user 7,227 + system 16,455) = 1.03 cores | `106,903 s` = 1.01 cores |
+| **Avg Indexing Speed (blocks/s)** | `42.5` (65,212 txs/s) | `9.3` (14,212 txs/s) |
+| **Era 1 (0–250k) blocks/s** | `5,709.1` (490,782 txs/s) | `499.0` (42,894 txs/s) |
+| **Era 2 (250k–500k) blocks/s** | `102.0` (106,911 txs/s) | `22.3` (23,406 txs/s) |
+| **Era 3 (500k–750k) blocks/s** | `26.2` (49,629 txs/s) | `6.6` (12,490 txs/s) |
+| **Era 4 (750k–tip) blocks/s** | `21.0` (67,745 txs/s) | `4.1` (13,301 txs/s) |
+| **Time to 25 / 50 / 75 % of height** | `0:00:41` / `0:37:47` / `3:08:44` | `0:08` / `3:02` / `13:15` (h:mm) |
+| **Peak RAM during IBD (GB)** | resident `20.6`, of which its own memory (footprint) `1.11`; the rest is mapped index pages | resident `12.4`, footprint `17.0` |
+| **Steady-State Idle RAM (GB)** | resident median `1.49` (0.07 to 13.5: mapped pages come and go); footprint median `0.12` | resident `0.06` to `2.8` (`db_mem=2048`) |
+| **Final Index Disk Size (GB)** | `342.4` | `212.3` (`du -sk` as root, 2026-12-30, at the tip; `db_mem=2048`) |
+| **Peak Disk Usage during IBD (GB)** | `367.6` | `TBD` |
+| **Total SSD Bytes Written (TB)** | about `3.53 to 3.58` (device counter less the neighbours' rate) | `TBD` (not recorded) |
+| **Write Amplification (Written / Final)** | about `10.3x to 10.5x` | `TBD` |
+| **Max Compaction / Merge Pause (s)** | not measurable from outside: no merge is logged. Longest wait between two progress lines (one per ~5,000 blocks): `361` s | n/a |
+
+### 7A.3 Electrum Query Latency & Throughput — Cold vs. Warm (Metrics 6–7)
+
+#### Warm Cache (Throughput req/s · p50 / p99 ms)
+
+Throughput: 8 connections, 16 requests pipelined per write (4 for the 1k–10k rows), 2 s, a Python generator (so a floor). Latency: one connection, one request at a time.
+
+| Query | Hematite | Fulcrum |
+| --- | ---: | ---: |
+| `transaction.get` (random) | `235,657 req/s · 0.040 / 0.119 ms` | `19,196 req/s · 0.215 / 0.430 ms` |
+| `transaction.get_merkle` | `11,888 req/s · 0.259 / 0.919 ms` | `10,121 req/s · 0.938 / 4.287 ms` |
+| `scripthash.get_balance` (unused) | `343,405 req/s · 0.026 / 0.114 ms` | `111,630 req/s · 0.056 / 0.097 ms` |
+| `scripthash.get_balance` (1–50 txs) | `346,835 req/s · 0.028 / 0.084 ms` | `111,461 req/s · 0.060 / 0.107 ms` |
+| `scripthash.get_balance` (100–500 txs) | `318,444 req/s · 0.036 / 0.089 ms` | `110,692 req/s · 0.063 / 0.103 ms` |
+| `scripthash.get_balance` (1k–10k txs) | `126,243 req/s · 0.036 / 0.116 ms` | `92,288 req/s · 0.061 / 0.679 ms` |
+| `scripthash.get_history` (1–50 txs) | `326,197 req/s · 0.031 / 0.101 ms` | `60,014 req/s · 0.052 / 0.127 ms` |
+| `scripthash.get_history` (100–500 txs) | `40,763 req/s · 0.084 / 0.176 ms` | `2,254 req/s · 0.305 / 0.646 ms` |
+| `scripthash.get_history` (1k–10k txs) | `4,552 req/s · 4.317 / 2118.817 ms` | `166 req/s · 2.718 / 8.201 ms` |
+| `scripthash.listunspent` (100–500 txs) | `26,643 req/s · 0.073 / 0.188 ms` | `60,443 req/s · 0.061 / 0.417 ms` |
+| `scripthash.listunspent` (1k–10k txs) | `7,509 req/s · 0.276 / 2.087 ms` | `2,242 req/s · 0.123 / 9.733 ms` |
+| `block.header` | `483,701 req/s · 0.023 / 0.045 ms` | `116,785 req/s · 0.048 / 0.086 ms` |
+| `headers.subscribe` | `441,862 req/s · 0.022 / 0.079 ms` | `320,534 req/s · 0.033 / 0.110 ms` |
+| `estimatefee` | `440,402 req/s · 0.023 / 0.078 ms` | `23,654 req/s · 0.133 / 0.490 ms` |
+
+Notes: Fulcrum answers `transaction.get` and `get_merkle` by asking Bitcoin Core; Hematite reads the block files itself. The Hematite p99 of
+`get_history (1k–10k)` is one first read of pages that had left memory (2.1 s); the same call repeated takes 2 to 20 ms.
+
+#### Cold Cache (p50 / p95 / p99 ms)
+
+"Cold" = scripts and transactions drawn fresh, never asked before by any test; the page cache was NOT purged (that needs root).
+
+| Query | Hematite | Fulcrum |
+| --- | ---: | ---: |
+| `transaction.get` (random) | `2.4 / 3.7 / 4.6 (n=221)` | `3.7 / 8.2 / 9.6 (n=220)` |
+| `scripthash.get_balance` (1–50 txs) | `3.4 / 5.5 / 5.8 (n=124)` | `1.6 / 2.0 / 2.3 (n=124)` |
+| `scripthash.get_history` (1–50 txs) | `3.2 / 5.7 / 7.5 (n=126)` | `2.2 / 5.8 / 8.9 (n=126)` |
+| `scripthash.get_history` (51–500 txs) | `13.1 / 28.9 / 47.1 (n=27)` | `7.9 / 17.4 / 20.5 (n=27)` |
+| `scripthash.get_history` (501–10k txs) | `56.2 / 496.9 / 496.9 (n=15)` | `45.2 / 170.2 / 170.2 (n=15)` |
+| `scripthash.get_history` (10k–100k txs) | `372.4 / 1015.2 / 1015.2 (n=9)` | `not asked (see note)` |
+| `scripthash.listunspent` (51–500 txs) | `5.8 / 12.4 / 18.1 (n=26)` | `1.7 / 7.0 / 13.5 (n=26)` |
+
+First call against the second, scripts with 10,000 to 52,000 transactions (17 scripts): Hematite 0.07 to 2.4 s then 4 to 22 ms; Fulcrum 0.06 to 0.73 s then 14 to 53 ms.
+
+### 7A.4 Concurrency, Live Chain, Mempool, Recovery & Stability (Metrics 8–12)
+
+Each client: `headers.subscribe` + 20 `scripthash.subscribe`, then 2 mixed reads a second for 10 s (so throughput is the offered load, not a ceiling).
+
+| Metric | Hematite | Fulcrum |
+| --- | ---: | ---: |
+| **200 clients: throughput / p99 / RAM** | 400 req/s / p50 0.19, p99 730.3, max 1996 ms / RAM: see note; 0 errors, 0 dropped | 397 req/s / p50 0.80, p99 48.5, max 134 ms / +15 MB resident; 0 errors, 0 dropped |
+| **1,000 clients: throughput / p99 / RAM** | 1,999 req/s / p50 0.36, p99 3.8, max 63 ms / RAM: see note; 0 errors, 0 dropped | 2,000 req/s / p50 0.85, p99 2.9, max 10 ms / +40 MB resident; 0 errors, 0 dropped |
+| **2,000 clients: throughput / p99 / RAM** | 3,999 req/s / p50 0.32, p99 1.6, max 9 ms / RAM: see note; 0 errors, 0 dropped | not run (it is in daily use on this machine; stopped at 1,000) |
+| **5,000 clients: throughput / p99 / RAM** | 9,999 req/s / p50 0.29, p99 90.2, max 303 ms / RAM: see note; 0 errors, 0 dropped | not run (it is in daily use on this machine; stopped at 1,000) |
+| **Memory per client** | on mainnet its resident memory is mapped index pages (5 to 25 GB, moving with what was read), so a per-client figure cannot be read there. Regtest, same build: 12,000 idle connections +29 MB; 2,000,000 subscriptions on 40 connections about 650 MB, back to 40 MB a minute after they leave | see the rows above |
+| **New block -> tip updated (median / p95 / max ms)** | `198` / `862` / `26296` over 149 live blocks (after Bitcoin Core's ZMQ `hashblock`). The maximum is one block (982,385) that arrived two minutes into a nightly database build on the same machine and drive (load average 66; Fulcrum took `7126` on it); the next slowest was `3191` | `1255` / `2358` / `7126` (no ZMQ: it polls every 2 s) |
+| **New block -> all 200 clients notified (ms)** | last client median `199`, max `26759` (the same block); first-to-last spread median `3.2`, p95 `8.1`, over 100 ms on `3` of 149 blocks (max `3164`) | not run (one client) |
+| **Initial mempool ingest time (s) @ N txs** | inside the restart times below: about 2,900 and 3,100 transactions in the node's mempool at the two starts | `TBD` |
+| **Unconfirmed tx/history lookup p99 (ms)** | mainnet, 160 transactions timed from Bitcoin Core's ZMQ `rawtx`, median / p99 / max: listed under its output's script (`scripthash.get_mempool`) after `133` / `259` / `269`; returned by `transaction.get` after `133` / `258` / `269`. Regtest: a new transaction is in `get_history` 0.06 s after the node has it, a replacement (RBF) after 0.13 s | listed under its script after `1107` / `2029` / `2033` (no ZMQ here: it polls the node's mempool every 2 s); `transaction.get` `2` / `11` / `11`, but Fulcrum hands an unknown txid on to the node, so that is the node's time |
+| **Clean restart time to ready (s)** | `about 6.3` on the full index: process start to the first Electrum answer, after 12 h of running (start line 14:14:31Z, serving 14:14:37.3Z). There is no clean shutdown: every signal kills it (exit by signal within 11 ms) | `TBD` (in daily use on this machine; not restarted for this) |
+| **Crash (`SIGKILL`) recovery time (s) & valid?** | mainnet: `about 1.2` from the supervisor's restart to the first answer (11.3 s after the kill, 10 s of it launchd's restart delay); killed between blocks, a minute after the restart above. Valid: 442 freshly drawn scripts against Bitcoin Core + the ledger afterwards, 0 mismatches. Regtest: 12 kills while blocks arrived + 20 first syncs each killed 1 to 4 times: all 32 recovered and matched the node | `TBD` |
+| **Soak test duration (h) & RSS drift (%)** | `24.0` h (the watcher was restarted once, 1.5 h in, after the deliberate stop and kill above); resident memory is mapped pages (it moves with what was read: no drift figure can be read from it) | same run |
+| **Soak test errors / disconnects** | `0` errors; `0` disconnects outside the two deliberate stops (201 kept connections) | `0` disconnects (1 kept connection) |
+| **Soak: an idle kept connection, one ping a minute (22.4 h with no test running)** | median `0.25` ms, p95 `1.1` ms; `24` of 1,334 over 0.5 s (max `5.2` s). A new connection every 100 ms for 23 h got no answer within 2 s `5` times | median `0.37` ms, p95 `1.1` ms; `0` over 0.5 s (max `138` ms) |
+
+Notes: Hematite's 200-client row has a median of 0.19 ms and a p99 of 730 ms (max 2.0 s). A request runs to its end on its server thread, disk reads included,
+so one first read of a long history holds up every other client of that thread: with 16 connections pinging every 5 ms, each cold history of 23,000 to 83,000
+entries on a 17th connection (0.06 to 4.7 s) stalled one of them for its whole length. The same 16-connection load used 2 to 4 of the 4 server threads from run to run.
+Fulcrum was not asked for cold histories over 10,000 entries in the cold pass (its answer for the largest scripts is hundreds of MB); the busy-script line above covers 10k to 52k.
+The soak's slow pings are the same effect under a light load: 200 idle subscribed clients, one probe of five calls a minute, and the chain. About half of them fell while another program
+read the drive hard, but that was also about half of the time, so the neighbours do not explain them; three of the five 2 s waits began within a second of a new block.
+
+### 7A.5 Correctness Verification Summary
+
+| Comparison Pair | Queries Compared | Mismatches | Known / Explained Differences |
+| --- | ---: | ---: | --- |
+| Hematite vs. Fulcrum (Electrum, every method) | `9,557` | `0` in data; `35` in behaviour | Histories (in order), balances, unspent lists, status hashes, raw transactions, merkle proofs, checkpoint proofs: identical. The 35: 7 are Fulcrum's (a height of 2^32 or more wraps to block 0; 2^64 gets no answer), 2 were mempool timing and equal on a second look, the rest are edge cases listed in the issue notes (batch over 20, `block.headers` checkpoint past the tip, verbose `transaction.get`, stricter parameter types) |
+| Hematite vs. Fulcrum (470 drawn scripts, the calls a wallet makes) | `352` scripts, `9,947` history entries | `0` | 118 scripts were over the compare cap and not sent to both |
+| Hematite vs. Fulcrum, live for 24 h (100 watched scripts' status 90 s after each block; a probe of 5 calls on a new connection each minute) | `14,716` status comparisons, `1,436` probe rounds at the same tip | `0` | 4 probe rounds fell between the two servers' tips and were not compared |
+| Hematite vs. Bitcoin Core + an independent UTXO ledger | `448` scripts: `82,548` funding transactions, `19,056` spends, `6,541` unspent outputs | `0` | 22 more scripts are over `--electrum-txs-limit 100000` and were refused as designed |
+| Hematite REST vs. Bitcoin Core, the ledger and its own Electrum side | `11,823` checks | `0` in data; `5` in behaviour | 4: a pay-to-anchor output is typed `unknown` (Bitcoin Core says `anchor`; blockstream.info also says `unknown`). 1: `HEAD` answers 404 |
+| Hematite REST vs. blockstream.info (`/tx/:txid`, member by member, asm included) | `63` | `0` | blocks 7,294 to 982,145: segwit, taproot and pay-to-anchor included |
+| Proofs rebuilt against Bitcoin Core's headers | `900` Electrum merkle branches, `300` REST `merkle-proof`, `300` `merkleblock-proof`, and the checkpoint proofs (`489` comparisons and rebuilds) | `0` | — |
+| Regtest, against an index built from the node's blocks, after every fault | `60` full comparisons of about 2,000 scripts each | `0` | after 32 kills, 8 reorganizations (1 to 150 blocks), node restarts, 60,000 fuzzed requests |
+
+### 7A.6 What this run was not
+
+- Other services ran beside both syncs: PostgreSQL (a tablespace on the same drive, with a nightly build reading it at ~900 MB/s when Hematite started), Bitcoin Core, and the other indexer at the tip. After the sync the same drive was read by other programs at 0.5 to 0.8 GB/s for about 10 minutes of every 30, and harder for some hours each night: every latency here includes that. Fulcrum also shared its first 47 minutes with an earlier Hematite run.
+- **Fulcrum was not at its best, and not as upstream ships it.** Bitcoin Core 32 answers pipelined requests on one connection about 50 ms apart (bitcoin/bitcoin #37360, a regression from v31). Fulcrum pipelines, so it ran with a local patch that keeps one request in flight per connection. On Core 31 it would be faster; unpatched on Core 32, far slower. **Pin the Bitcoin Core version in section 3.3 and say so**: it changes every indexer that syncs over RPC.
+- Hematite ran inside a macOS sandbox as its own account; the drive is an external enclosure; no `purge`, no reboot, Spotlight and Time Machine do not touch the volume.
+- The load generator is Python. Its throughput figures compare the two servers with each other, not with the README's (measured with another tool on a chain that fits in memory).
+- No second Esplora server ran here, so REST has no speed comparison.
+
+### 7A.7 Where the numbers come from
+
+`sync_report.py` (telemetry.csv at 10 s + the timestamped log + block sizes), `electrum_speed.py`, `rest_speed.py`, `experiments.py`, `soak_watch.py` / `soak_report.py`, `mempool_latency.py`, `electrum_conformance.py`, `rest_conformance.py`, `verify_electrum_against_ledger.py`, `lab_tests.py` (regtest).
+
+---
+
 ## 8. Expected Performance Bottlenecks & Hypotheses for Hematite
 
 Based on code inspection of Hematite's current architecture (`src/`), these are the specific areas to instrument and scrutinize during full-mainnet runs:
