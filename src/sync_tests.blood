@@ -1,7 +1,7 @@
 namespace hematite
 
 @derive(Copy, Eq)
-enum UndoFault { None, Missing, Shorter, Replaced, Warmup, Disconnect }
+enum UndoFault { None, Missing, Shorter, Replaced, Warmup, Disconnect, Wrong }
 
 /// A bitcoind that knows `blocks`, of which the first `len` are its chain.
 struct FakeNode {
@@ -105,6 +105,7 @@ priv fn FakeNode.undo_reply(mut n: FakeNode, path: str) -> Option<Reply> {
         if n.fault == .Shorter { n.len = 3 }
         if n.fault == .Missing || n.fault == .Shorter { return .Some(text_reply(404, "missing undo", .None)) }
         if n.fault == .Replaced { n.blocks[3][76] = 42 }
+        if n.fault == .Wrong { return .Some(raw_reply([3u8, 0, 0, 0].to_vec(), 0)) }
         out.push_bytes([2, 0, 1])
         out.push_u64_le(80)
         out.push_bytes([5, 99, 99, 99, 99, 99])
@@ -296,6 +297,47 @@ test "the startup sync client requests spent outputs for a later direct batch" {
         }
         assert imported
         assert state.with({ n => n.undo_heights.len() == 1 && n.undo_heights[0] == 3 })
+        check_small_chain(st.ix, chain)?
+    }
+}
+
+test "with spent outputs, a damaged block file is given up for bitcoind, whose own mismatch is fatal" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.MemFs, std.tasks.PoolTasks } {
+        let chain = small_chain()
+        let damaged = chain.blocks.clone()
+        // The header is right, and the number of transactions isn't.
+        damaged[3][HEADER_LEN] = 3
+        put_blocks("/blocks", damaged, 4, TEST_MASK)?
+        let files = find_blocks("/blocks", hash_in(chain.blocks, 3), 3, 4)?
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        for i in 0..3 { add(mut st, chain.blocks[i])? }
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
+        let listener = std.os.into_raw(move l)
+        let r = Rpc.new(addr, .Given { text: "a:b" })
+        let state = std.sync.Mutex.new(FakeNode.new(chain.blocks.clone(), 4))
+        defer { let _ = std.sync.Mutex.into_inner(move state) }
+        let seen: Vec<str> = []
+        scope {
+            let fake = fork { run_fake(listener, state) }
+            try {
+                wait_for_bitcoind(mut r, .Regtest, true)?
+                seen.push("${append_from(mut st, files, 3, mut r)?} ${st.ix.height_count()}")
+                state.with { n => n.fault = .Wrong }
+                seen.push(follow_text(mut st, mut r, live, .None)?)
+                seen.push("${st.ix.height_count()}")
+                state.with { n => n.fault = .None }
+                seen.push(follow_text(mut st, mut r, live, .None)?)
+            } catch { _ => seen.push("failed") }
+            state.with { n => n.quit = true }
+            r.disconnect()
+            try { std.sys.Net.close_quiet(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => () }
+            std.tasks.Task.join_ok(move fake)
+        }
+        assert seen == ["false 3", "fatal: inconsistent block or spenttxouts data in batch starting at 3", "3", "ok"].to_vec()
         check_small_chain(st.ix, chain)?
     }
 }

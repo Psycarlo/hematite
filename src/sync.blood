@@ -224,15 +224,7 @@ fn append_batch(mut st: Store, mut batch: Batch, mut r: Rpc) needs { std.sys.Fs,
             fail RpcError.Down { message: "chain changed while fetching spent outputs" }
         }
     }
-    try { st.append(batch)? } catch {
-        Truncated { at } => {
-            if batch.undo.len() > 0 {
-                fail SpentOutputsUnavailable { message: "inconsistent block or spenttxouts data in batch starting at $from" }
-            }
-            fail Truncated { at: at }
-        },
-        _ => ?,
-    }
+    st.append(batch)?
 }
 
 /// Indexes some blocks from height `from` on, read from bitcoind's files. False, with nothing
@@ -323,7 +315,16 @@ pub fn catch_up(mut st: Store, mut r: Rpc, live: std.sync.Mutex<Live>, blocks_di
                 at = to
             }
             if whole && batch.blocks.len() > 0 {
-                append_batch(mut st, mut batch, mut r)?
+                try { append_batch(mut st, mut batch, mut r)? } catch {
+                    Truncated { at } => {
+                        // The blocks are bitcoind's own answer, so there is nowhere else to get them.
+                        if batch.undo.len() > 0 {
+                            fail SpentOutputsUnavailable { message: "inconsistent block or spenttxouts data in batch starting at $from" }
+                        }
+                        fail Truncated { at: at }
+                    },
+                    _ => ?,
+                }
                 done = true
             }
         }
