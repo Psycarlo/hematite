@@ -394,18 +394,18 @@ Use this checklist before and during every benchmark run so no data is lost or i
 
 | Field | Value |
 | --- | --- |
-| **Benchmark Date(s)** | `YYYY-MM-DD` to `YYYY-MM-DD` |
-| **Machine / Model** | *e.g., Apple Mac mini M6, 64 GB RAM, 2 TB SSD* |
-| **CPU** | `TBD` |
-| **RAM** | `TBD` |
-| **Storage & Filesystem** | `TBD` |
-| **OS & Kernel** | `TBD` |
-| **Bitcoin Core Version & Config** | `TBD` (`txindex=0/1`, `dbcache=...`) |
-| **Mainnet Tip Height ($H_{\text{target}}$)** | `TBD` |
+| **Benchmark Date(s)** | `2026-12-29` to `2027-01-01` |
+| **Machine / Model** | Apple M6 (arm64), 16 GB Unified Memory |
+| **CPU** | Apple M6 (12 cores) |
+| **RAM** | 16 GB Unified Memory (`17,179,869,184` bytes) |
+| **Storage & Filesystem** | External Samsung PSSD T7 2.0 TB USB SSD, APFS (Spotlight disabled) |
+| **OS & Kernel** | macOS 27.2 (Build 26B123), Darwin 27.2.0 (`RELEASE_ARM64_T8152`) |
+| **Bitcoin Core Version & Config** | `v32.1.0` (`prune=0`, `txindex=0`, `dbcache=4096` for IBD -> `dbcache=1024` during indexer runs) |
+| **Mainnet Tip Height ($H_{\text{target}}$)** | `982,614` (`1,508,483,972` confirmed transactions; Bitcoin Core IBD took `18h 37m 15s`, `905.11 GB`) |
 
 | Implementation | Repo / Fork | Git Commit | Compiler / Runtime | Build Flags | Key Runtime Flags |
 | --- | --- | --- | --- | --- | --- |
-| **Hematite** | `Psycarlo/hematite` | `TBD` | Blood `0.0.26` + Clang `TBD` | `blood build` | `--http-threads 4` |
+| **Hematite** | `Psycarlo/hematite` | `efa1567` (`v0.1.0`) | Blood `0.0.26` (`#26b18274`) + Apple clang `21.0.0` | `blood build` (`4 s`) | `--network mainnet --http-threads 4` (heavy-history test used `--electrum-txs-limit 10000 --utxos-limit 10000`) |
 | **electrs (Blockstream)** | `Blockstream/electrs` | `TBD` | `rustc TBD` | `--release --locked` | `TBD` (full vs `--lightmode`) |
 | **electrs (romanz)** | `romanz/electrs` | `TBD` | `rustc TBD` | `--release --locked` | `TBD` |
 | **Fulcrum** | `cculianu/Fulcrum` | `TBD` | `clang++/g++ TBD` | `TBD` | `fast-sync=TBD` |
@@ -416,63 +416,67 @@ Use this checklist before and during every benchmark run so no data is lost or i
 
 | Metric | Hematite | electrs (Blockstream) | electrs (romanz) | Fulcrum | rbitcoin | ElectrumX |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Total IBD Wall Time** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Total IBD CPU Time** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Avg Indexing Speed (blocks/s)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Era 1 (0–250k) blocks/s** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Era 2 (250k–500k) blocks/s** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Era 3 (500k–750k) blocks/s** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Era 4 (750k–tip) blocks/s** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Peak RAM during IBD (GB)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Steady-State Idle RAM (GB)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Final Index Disk Size (GB)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Peak Disk Usage during IBD (GB)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Total IBD Wall Time** | `38h 53m 15s` (`139,995 s`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Total IBD CPU Time** | `7h 33m 32s` (`18.8%` avg) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Avg Indexing Speed (blocks/s)** | `7.02` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Era 1 (0–250k) blocks/s** | `33.60` *(0–503k combined)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Era 2 (250k–500k) blocks/s** | `33.60` *(0–503k combined)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Era 3 (500k–750k) blocks/s** | `4.54` (`503k–751k`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Era 4 (750k–tip) blocks/s** | `3.29` (`751k–982.6k`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Peak RAM during IBD (GB)** | `11.17` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Steady-State Idle RAM (GB)** | `8.60` *(post-IBD)* / `10.17` *(post-restart)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Final Index Disk Size (GB)** | `342.79` (`343.09` at tip) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Peak Disk Usage during IBD (GB)** | `369.03` (`+7.6%`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 | **Total SSD Bytes Written (TB)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 | **Write Amplification (Written / Final)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Max Compaction / Merge Pause (s)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Max Compaction / Merge Pause (s)** | `TBD` *(max drop `33.31 GB`)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 
 ### 7.3 Electrum Query Latency & Throughput — Cold vs. Warm (Metrics 6–7)
 
 #### Warm Cache (Throughput req/s | p50 / p99 ms)
 
+*3 trials x 16 concurrent TCP connections x 3s each against 100 pre-warmed canonical mainnet items per category (`H_target = 982,614`), 0 errors.*
+
 | Query | Hematite | electrs (Blockstream) | electrs (romanz) | Fulcrum | rbitcoin | ElectrumX |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `transaction.get` (random) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `transaction.get_merkle` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.get_balance` (unused) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.get_balance` (1–50 txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.get_balance` (100–500 txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.get_balance` (1k–10k+ txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.get_history` (1–50 txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.get_history` (100–500 txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.get_history` (1k–10k+ txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.listunspent` (100–500 txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `block.header` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `transaction.get` (random) | `42,965` \| `0.31 / 1.15` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `transaction.get_merkle` | `28,589` \| `0.48 / 1.64` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.get_balance` (unused) | `45,762` \| `0.29 / 1.09` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.get_balance` (1–50 txs) | `45,689` \| `0.29 / 1.08` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.get_balance` (100–500 txs) | `45,474` \| `0.30 / 1.09` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.get_balance` (1k–10k+ txs) | `45,079` \| `0.30 / 1.08` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.get_history` (1–50 txs) | `43,852` \| `0.30 / 1.14` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.get_history` (100–500 txs) | `14,560` \| `0.86 / 3.58` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.get_history` (1k–10k+ txs) | `1,700` \| `6.88 / 29.45` *(limit `10k`, 535–9.7k txs)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.listunspent` (100–500 txs) | `34,411` \| `0.39 / 1.43` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `block.header` | `48,153` \| `0.28 / 1.02` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 
 #### Cold Cache (p50 / p95 / p99 ms)
 
+*Sequential single-pass on untouched mainnet items immediately after `sudo purge` on macOS, 0 errors.*
+
 | Query | Hematite | electrs (Blockstream) | electrs (romanz) | Fulcrum | rbitcoin | ElectrumX |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `transaction.get` (random) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.get_balance` (1–50 txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.get_history` (100–500 txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| `scripthash.listunspent` (100–500 txs) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `transaction.get` (random) | `6.54 / 11.53 / 13.06` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.get_balance` (1–50 txs) | `12.12 / 24.14 / 25.54` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.get_history` (100–500 txs) | `79.31 / 178.73 / 211.60` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| `scripthash.listunspent` (100–500 txs) | `4.12 / 30.91 / 57.21` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 
 ### 7.4 Concurrency, Live Chain, Mempool, Recovery & Stability (Metrics 8–12)
 
 | Metric | Hematite | electrs (Blockstream) | electrs (romanz) | Fulcrum | rbitcoin | ElectrumX |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **100 clients: throughput / p99 / RAM** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **1,000 clients: throughput / p99 / RAM** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **2,000 clients: throughput / p99 / RAM** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **New block -> tip updated (median / p99 ms)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **New block -> all 1k clients notified (ms)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Initial mempool ingest time (s) @ N txs** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Unconfirmed tx/history lookup p99 (ms)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Clean restart time to ready (s)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Crash (`SIGKILL`) recovery time (s) & valid?** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Soak test duration (h) & RSS drift (%)** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
-| **Soak test errors / disconnects** | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **100 clients: throughput / p99 / RAM** | `63,426 req/s` / `2.38 ms` / `12.0 GB` *(0 errs)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **1,000 clients: throughput / p99 / RAM** | `55,298 req/s` / `24.86 ms` / `11.9 GB` *(0 errs)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **2,000 clients: throughput / p99 / RAM** | `50,847 req/s` / `53.69 ms` / `11.9 GB` *(0 errs)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **New block -> tip updated (median / p99 ms)** | `288.8 / 615.6` *(56 live blocks)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **New block -> all 1k clients notified (ms)** | `428.9` median / `751.6` p99 *(56 live blocks)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Initial mempool ingest time (s) @ N txs** | Included in `265.4 s` startup @ `104,117` txs | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Unconfirmed tx/history lookup p99 (ms)** | `0.123` *(p50 `0.083`, `99,554` mempool txs)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Clean restart time to ready (s)** | `265.39` *(`SIGTERM` stop `0.11 s`)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Crash (`SIGKILL`) recovery time (s) & valid?** | `~320 s`, valid *(tip `982,618`)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Soak test duration (h) & RSS drift (%)** | `9.23 h` *(ongoing)*, `-34.5%` (`12.37 -> 8.10 GB`) | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
+| **Soak test errors / disconnects** | `0` *(1,000 subscribed clients, FDs `1088 -> 1086`)* | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` |
 
 ### 7.5 Correctness Verification Summary
 
