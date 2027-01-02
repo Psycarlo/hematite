@@ -112,18 +112,18 @@ fn check_wide(ix: Index, w: Wide) {
     }
     assert wrong == 0
     for (tx, vout, by) in w.spent {
-        let (a, b) = ix.spender(tx, vout) ?? (0, 9)
+        let (a, b) = spender_of(ix, tx, vout) ?? (0, 9)
         if a != by || b != 0 { wrong = wrong + 1 }
     }
     assert wrong == 0
     for c in w.coins {
-        if ix.spender(c.tx, c.coin.vout) is .Some(_) { wrong = wrong + 1 }
+        if spender_of(ix, c.tx, c.coin.vout) is .Some(_) { wrong = wrong + 1 }
     }
     assert wrong == 0
     for n in 0u32..WIDE_SCRIPTS {
         let t = Tally { rows: 0, sum: 0 }
         let last: u64 = 0
-        for r in ix.history(std.crypto.sha256(wide_script(n)), 0) {
+        for r in all_history(ix, std.crypto.sha256(wide_script(n))) {
             for i in r.from..r.to {
                 let row = ix.history_row(r.segment, i)
                 t.note(row.tx, row.slot, row.value)
@@ -200,6 +200,6 @@ test "blocks that pay nobody can be merged" {
         st.merge_run(0, 3)?
         assert st.cat.segments.len() == 1
         assert st.ix.height_count() == 3
-        assert st.ix.find_block(prev) == .Some(2)
+        assert height_at(st.ix, prev) == .Some(2)
     }
 }

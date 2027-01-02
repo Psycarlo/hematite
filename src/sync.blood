@@ -133,9 +133,9 @@ fn publish(mut st: Store, live: std.sync.Mutex<Live>, from_tx: u32) needs { std.
             for tx in from_tx..st.ix.tx_count() { mined.push(Id { raw: st.ix.txid(tx) }) }
         } else {
             for id in l.pool.txs.keys_view() {
-                if st.ix.find_tx(id.raw) is .Some(tx) {
-                    if tx >= from_tx { mined.push(id) }
-                }
+                // All requests wait for this, so it has to do without the older segments, which
+                // may have to be read from the disk.
+                if st.ix.find_tx_from(id.raw, from_tx) is .Some(_) { mined.push(id) }
             }
         }
         l.pool.drop(mined)
@@ -412,8 +412,13 @@ struct Arrival {
 /// The output that `prev` names, when it is in the chain.
 pub fn Index.output(ix: Index, prev: OutPoint) -> Option<Prevout> needs { std.sys.Fs } fails { Gone } {
     let .Some(tx) = ix.find_tx(prev.id) else { return .None }
+    ix.output_of(tx, prev.vout)?
+}
+
+/// Output `vout` of transaction number `tx`.
+fn Index.output_of(ix: Index, tx: u32, vout: u32) -> Option<Prevout> needs { std.sys.Fs } fails { Gone } {
     let raw = ix.raw_tx(tx)?
-    let .Some(o) = output_at(raw, prev.vout) else { return .None }
+    let .Some(o) = output_at(raw, vout) else { return .None }
     .Some(Prevout { value: o.value, script: cut(raw, o.script).to_vec() })
 }
 

@@ -73,10 +73,25 @@ priv fn script_hash_of(byte: u8) -> [u8; 32] {
     std.crypto.sha256(script)
 }
 
+/// Where all history rows of the script are.
+priv fn all_history(ix: Index, script_hash: [u8; 32]) -> Vec<HistoryRange> {
+    provide { std.sys.Clock.Fixed } { ix.history(script_hash, 0) ?? [] }
+}
+
+/// `Index.spender` without a limit on the time.
+priv fn spender_of(ix: Index, tx: u32, vout: u32) -> Option<(u32, u32)> {
+    provide { std.sys.Clock.Fixed } { ix.spender(tx, vout) ?? Option.None }
+}
+
+/// The height of the block `hash`.
+priv fn height_at(ix: Index, hash: [u8; 32]) -> Option<u32> {
+    provide { std.sys.Clock.Fixed } { ix.find_block(hash) ?? Option.None }
+}
+
 /// Every history row of the script that repeats `byte`, as text.
 priv fn history_text(ix: Index, byte: u8) -> str {
     let out = std.bytes.Bytes.new()
-    for r in ix.history(script_hash_of(byte), 0) {
+    for r in all_history(ix, script_hash_of(byte)) {
         for i in r.from..r.to {
             let row = ix.history_row(r.segment, i)
             let kind = if row.is_spend() { "spend" } else { "fund" }
@@ -143,24 +158,27 @@ priv fn check_small_chain(ix: Index, c: Chain) needs { std.sys.Fs } fails { Gone
         assert std.bytes.eq(ix.txid(n), c.ids[i])
     }
     assert ix.find_tx(script_hash_of(1)) is .None
+    for i in 0..8 {
+        for from in 0u32..10 { assert ix.find_tx_from(c.ids[i], from) == if i.to_u32() >= from { .Some(i.to_u32()) } else { .None } }
+    }
     let heights: [u32; 8] = [0, 1, 1, 1, 2, 2, 3, 3]
     for i in 0..8 { assert ix.height_of(i.to_u32()) == heights[i] }
     for h in 0..4 {
         let b = ix.block(h.to_u32())
         assert std.bytes.eq(ix.raw_block(h.to_u32())?, c.blocks[h])
         assert std.bytes.eq(ix.header(h.to_u32()), c.blocks[h][0..80])
-        assert (ix.find_block(b.hash) ?? 99) == h.to_u32()
+        assert (height_at(ix, b.hash) ?? 99) == h.to_u32()
         assert b.weight == c.blocks[h].len().to_u32() * 4
     }
     assert history_text(ix, 0x61) == "fund 0:0 50; fund 2:1 20; spend 2:0 50 of 0:0; spend 3:0 20 of 2:1; fund 7:0 79; "
     assert history_text(ix, 0x62) == "fund 1:0 50; fund 2:0 30; fund 4:0 50; spend 5:0 30 of 2:0; spend 5:1 50 of 1:0; fund 6:0 50; "
     assert history_text(ix, 0x63) == "fund 3:0 19; fund 5:0 80; spend 7:0 80 of 5:0; "
     assert history_text(ix, 0x6a) == ""
-    let (a, b) = ix.spender(2, 0) ?? (99, 99)
+    let (a, b) = spender_of(ix, 2, 0) ?? (99, 99)
     assert a == 5 && b == 0
-    let (a, b) = ix.spender(5, 0) ?? (99, 99)
+    let (a, b) = spender_of(ix, 5, 0) ?? (99, 99)
     assert a == 7 && b == 0
-    assert ix.spender(3, 0) is .None
+    assert spender_of(ix, 3, 0) is .None
 }
 
 /// Makes an index of the first block; returns the number of its segment.
@@ -257,7 +275,7 @@ test "a whole chain in one batch" {
 }
 
 /// The transactions with the numbers `txs`, each as the API shows it.
-priv fn shown(ix: Index, txs: Vec<u32>) -> Vec<str> needs { std.sys.Fs } fails { Truncated, Gone } {
+priv fn shown(ix: Index, txs: Vec<u32>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Truncated, Gone, Slow } {
     let all: Vec<str> = []
     for v in ix.tx_views(txs)? {
         let out = std.bytes.Bytes.new()
@@ -268,7 +286,7 @@ priv fn shown(ix: Index, txs: Vec<u32>) -> Vec<str> needs { std.sys.Fs } fails {
 }
 
 test "transactions look the same whatever they are shown with" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let c = small_chain()
         let st = open_store("/ix", no_node())?
         defer st.close()
@@ -301,7 +319,7 @@ test "a reorganization takes blocks out and keeps their transactions" {
         st.pop_to(3)?
         assert st.ix.height_count() == 3
         assert st.ix.find_tx(c.ids[7]) is .None
-        assert st.ix.spender(5, 0) is .None
+        assert spender_of(st.ix, 5, 0) is .None
         let .Some(old) = st.ix.orphaned_tx(c.ids[7]) else { assert false; return }
         assert std.bytes.eq(old, c.raws[7])
         let .Some(gone) = st.ix.orphaned_block(sha256d(c.blocks[3][0..80])) else { assert false; return }
@@ -445,12 +463,12 @@ test "many outputs of old transactions spent in one batch" {
         add(mut st, make_block(1, st.ix.block(0).hash, [make_coinbase(1, 9, 0x61), spend, near]))?
         for i in 0..200 {
             let tx = i.to_u32() + 1
-            let (a, b) = st.ix.spender(tx, 2) ?? (99, 999)
+            let (a, b) = spender_of(st.ix, tx, 2) ?? (99, 999)
             assert a == 202 && b == 199 - i.to_u32()
-            let (a, b) = st.ix.spender(tx, 1) ?? (99, 999)
+            let (a, b) = spender_of(st.ix, tx, 1) ?? (99, 999)
             assert a == 202 && b == 200 + i.to_u32()
         }
-        let (a, b) = st.ix.spender(202, 0) ?? (99, 999)
+        let (a, b) = spender_of(st.ix, 202, 0) ?? (99, 999)
         assert a == 203 && b == 0
         let spent: u64 = 0
         let text = history_text(st.ix, 0x64)

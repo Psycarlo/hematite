@@ -32,9 +32,14 @@ const MAX_TALKS: u64 = 16384
 const MAX_HELD: u64 = 134217728
 
 /// How many requests of one connection are answered before the others get their turn, and after how
-/// many nanoseconds it is over even with fewer.
+/// many nanoseconds it is over even with fewer. A request that takes longer than that by itself
+/// goes to a reader thread.
 const TURN: u64 = 16
 const TURN_NS: u64 = 2000000
+
+/// How many requests may take too long before a thread has looked after all of its connections.
+/// Any more go to a reader thread as soon as they would have to read something.
+const MAX_SLOW: u64 = 3
 
 /// How many requests wait for a helper thread at most.
 pub const MAX_JOBS: u64 = 64
@@ -47,7 +52,7 @@ const SECOND: u64 = 1000000000
 /// The listener's token; a connection's token is its descriptor.
 const LISTENER: u64 = 9223372036854775808
 
-/// The token of the wake-up that comes with a helper's reply.
+/// The token of the wake-up that comes with the reply of another thread.
 const HELPER: u64 = 9223372036854775809
 
 /// What happens to the connection after a reply.

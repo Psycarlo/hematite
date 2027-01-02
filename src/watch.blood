@@ -67,6 +67,25 @@ pub fn Touched.since(t: Touched, from: u64) -> Option<Vec<Short>> {
     if from < t.base { .None } else { .Some(t.keys[from - t.base..t.keys.len()].to_vec()) }
 }
 
+/// Whether `key` was touched at one of the positions from `from` to `to`, or may have been.
+pub fn Touched.has(t: Touched, key: Short, from: u64, to: u64) -> bool {
+    if from < t.base { return true }
+    for i in from - t.base..to - t.base {
+        if t.keys[i] == key { return true }
+    }
+    false
+}
+
+/// Whether a script waits for another look after something touched it.
+@derive(Copy, Eq)
+enum Turn {
+    None
+    /// It has a place in `Subs.due`.
+    Due
+    /// A reader thread looks at it. `seen` is what `Subs.seen` was when it was asked to.
+    Away { seen: u64 }
+}
+
 /// A script that connections of this thread subscribed to.
 struct Watched {
     script: Id,
@@ -74,8 +93,7 @@ struct Watched {
     status: Option<Id>,
     /// The descriptors of their connections.
     fds: Vec<i32>,
-    /// It was touched, and its place in `Subs.due` is waiting for its turn.
-    due: bool,
+    turn: Turn,
     /// Some subscribers know another status than `status`, so they are told even if it stays.
     split: bool,
     /// The next one with the same `Short`, or `NOWHERE`. Different scripts never share one, but
@@ -126,7 +144,7 @@ fn Subs.find(s: Subs, script: Id) -> Option<u64> {
 /// The status that a script's subscribers know, unless it has changed since or nobody watches it.
 pub fn Subs.known(s: Subs, script: Id) -> Option<Option<Id>> {
     let .Some(at) = s.find(script) else { return .None }
-    if s.all[at].due { .None } else { .Some(s.all[at].status) }
+    if s.all[at].turn == .None { .Some(s.all[at].status) } else { .None }
 }
 
 /// Notes that a subscriber of `script` was told `status`.
@@ -145,14 +163,14 @@ pub fn Subs.join(mut s: Subs, script: Id, fd: i32, status: Option<Id>) {
     }
     let short = Short.of(script.raw)
     let next = s.first.get_cloned(short) ?? NOWHERE
-    let fresh = Watched { script: script, status: status, fds: [fd], due: false, split: false, next: next }
+    let fresh = Watched { script: script, status: status, fds: [fd], turn: .None, split: false, next: next }
     let at = s.free.pop() ?? NOWHERE
     if at == NOWHERE {
         at = s.all.len()
         s.all.push(move fresh)
     } else {
         // It may still be listed in `due` from its last use.
-        fresh.due = s.all[at].due
+        fresh.turn = s.all[at].turn
         s.all[at] = move fresh
     }
     s.first.insert(short, at)
@@ -169,6 +187,7 @@ pub fn Subs.leave(mut s: Subs, script: Id, fd: i32) {
     }
     if s.all[at].fds.len() > 0 { return }
     s.all[at].fds = []
+    if s.all[at].turn is .Away { .. } { s.all[at].turn = .None }
     let short = Short.of(script.raw)
     let next = s.all[at].next
     let k = s.first.get_cloned(short) ?? NOWHERE
@@ -183,22 +202,52 @@ pub fn Subs.leave(mut s: Subs, script: Id, fd: i32) {
 
 /// Queues the entry `at` for another look.
 fn Subs.expect_change(mut s: Subs, at: u64) {
-    if s.all[at].due || s.all[at].fds.len() == 0 { return }
-    s.all[at].due = true
+    if s.all[at].turn != .None || s.all[at].fds.len() == 0 { return }
+    s.all[at].turn = .Due
     s.due.push(at)
 }
 
 /// The entry that has waited longest for another look.
-pub fn Subs.next_due(s: Subs) -> Option<u64> { if s.looked < s.due.len() { .Some(s.due[s.looked]) } else { .None } }
+pub fn Subs.next_due(mut s: Subs) -> Option<u64> {
+    while s.looked < s.due.len() {
+        let at = s.due[s.looked]
+        if s.all[at].fds.len() > 0 { return .Some(at) }
+        // Nobody watches it any more.
+        s.settle(at)
+    }
+    .None
+}
 
 /// The entry `at`, which `next_due` gave, had its look.
 pub fn Subs.settle(mut s: Subs, at: u64) {
-    s.all[at].due = false
+    s.all[at].turn = .None
     s.looked = s.looked + 1
     if s.looked == s.due.len() {
         s.due.clear()
         s.looked = 0
     }
+}
+
+/// The entry `at`, which `next_due` gave, gets its look from a reader thread.
+fn Subs.send_away(mut s: Subs, at: u64) {
+    s.settle(at)
+    s.all[at].turn = .Away { seen: s.seen }
+}
+
+/// The entry that the look was for. `None` when nobody waits for it any more.
+fn Subs.came_back(mut s: Subs, l: Looked) -> Option<u64> {
+    let .Some(at) = s.find(l.script) else { return .None }
+    if s.all[at].turn != (.Away { seen: l.seen }) { return .None }
+    s.all[at].turn = .None
+    .Some(at)
+}
+
+/// Queues the script for another look when something touched it since the one in `l` was asked for.
+fn Subs.look_again(mut s: Subs, live: std.sync.Mutex<Live>, l: Looked) {
+    let .Some(at) = s.find(l.script) else { return }
+    // What was touched later is still to be read.
+    let to = s.seen
+    if live.with({ x => x.pool.touched.has(Short.of(l.script.raw), l.seen, to) }) { s.expect_change(at) }
 }
 
 /// Reads the log, and queues the watched scripts that were touched.

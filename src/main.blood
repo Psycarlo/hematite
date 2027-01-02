@@ -10,6 +10,11 @@ const MAX_PAUSE_NS: u64 = 5000000000
 /// How many threads talk to bitcoind for the clients.
 const HELPERS: u64 = 2
 
+/// How many threads answer the slow requests for one of the servers. They mostly wait for the disk,
+/// so this has nothing to do with the number of cores: with a few, as many long requests would hold
+/// up all the other slow ones.
+const READERS: u64 = 16
+
 fn Rpc.probe_spenttxouts(mut r: Rpc) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { BadOption, RpcError } {
     let genesis = hash_text(r.hash_at(0)?)
     let problem = try {
@@ -141,9 +146,9 @@ fn new_worker(o: Options, node: NodeDir, key: std.crypto.SipKey, serves: Service
 }
 
 /// Server thread `server`.
-fn run_server(o: Options, node: NodeDir, key: std.crypto.SipKey, serves: Service, server: u64, listener: i32, most: u64, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+fn run_server(o: Options, node: NodeDir, key: std.crypto.SipKey, serves: Service, server: u64, listener: i32, most: u64, jobs: std.sync.Channel<Job>, reads: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let w = new_worker(o, node, key, serves)
-    try { serve(listener, server, most, jobs, done, ears, mut w, live)? } catch {
+    try { serve(listener, server, most, jobs, reads, done, ears, mut w, live)? } catch {
         e => {
             std.sys.Stdio.eprintln("the server stopped: ${io_message(e)}")
             std.sys.Process.exit(1)
@@ -152,10 +157,11 @@ fn run_server(o: Options, node: NodeDir, key: std.crypto.SipKey, serves: Service
     w.close()
 }
 
+/// A helper or reader thread, depending on `jobs`.
 fn run_helper(o: Options, node: NodeDir, key: std.crypto.SipKey, login: Login, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let w = new_worker(o, node, key, .Rest)
     let r = Rpc.new(o.daemon_addr, login)
-    run_errands(jobs, done, ears, mut w, mut r, live)
+    run_orders(jobs, done, ears, mut w, mut r, live)
     r.disconnect()
     w.close()
 }
@@ -195,7 +201,9 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     close_raw(open_listener(o.monitoring_addr)?)
     let r = Rpc.new(o.daemon_addr, login)
     wait_for_bitcoind(mut r, o.net, o.spenttxouts)?
-    let node = NodeDir { path: o.blocks_dir.clone(), open: node_files_each(files, o.threads) }
+    let (many, few) = node_files_each(files, o.threads)
+    let node = NodeDir { path: o.blocks_dir.clone(), open: many }
+    let small = NodeDir { path: o.blocks_dir.clone(), open: few }
     let st = open_store(o.db_dir, node)?
     defer { st.close() }
     let live = std.sync.Mutex.new(Live.new(st.cat)?)
@@ -206,7 +214,12 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
         }
     }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(MAX_JOBS)
-    defer { std.sync.Channel.close_drain(move jobs) { move j => { let _ = drop_job(move j) } } }
+    defer { drop_jobs(move jobs) }
+    // Each server has its own readers, so that slow REST pages don't hold up Electrum clients.
+    let pages: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer { drop_jobs(move pages) }
+    let histories: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer { drop_jobs(move histories) }
     let done: std.sync.Mutex<Vec<Done>> = std.sync.Mutex.new([])
     defer { let _ = std.sync.Mutex.into_inner(move done) }
     let ears: std.sync.Mutex<Vec<std.sys.Waker>> = std.sync.Mutex.new([])
@@ -228,10 +241,16 @@ fn run(o: Options, files: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, st
     scope {
         let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         all.push(fork { read_parts(o.db_dir, parts) })
-        for i in 0..o.threads { all.push(fork { run_server(o, node, key, .Rest, i, rest, most, jobs, done, ears, live) }) }
-        for i in 0..o.threads { all.push(fork { run_server(o, node, key, .Electrum, o.threads + i, electrum, talks, jobs, done, ears, live) }) }
-        all.push(fork { run_server(o, node, key, .Metrics, 2 * o.threads, metrics, most, jobs, done, ears, live) })
-        for i in 0..HELPERS { all.push(fork { run_helper(o, node, key, login, jobs, done, ears, live) }) }
+        for i in 0..o.threads { all.push(fork { run_server(o, node, key, .Rest, i, rest, most, jobs, pages, done, ears, live) }) }
+        for i in 0..o.threads { all.push(fork { run_server(o, node, key, .Electrum, o.threads + i, electrum, talks, jobs, histories, done, ears, live) }) }
+        all.push(fork { run_server(o, node, key, .Metrics, 2 * o.threads, metrics, most, jobs, pages, done, ears, live) })
+        for i in 0..HELPERS { all.push(fork { run_helper(o, small, key, login, jobs, done, ears, live) }) }
+        // `blood build` (0.0.26) refuses a loop for each of the two kinds.
+        for i in 0..2 * READERS {
+            all.push(fork {
+                if i % 2 == 0 { run_helper(o, small, key, login, pages, done, ears, live) } else { run_helper(o, small, key, login, histories, done, ears, live) }
+            })
+        }
         all.push(fork { run_watcher(o, login, bell) })
         let failed: Option<str> = .None
         let told: (u64, u64) = (0, 0)

@@ -594,7 +594,7 @@ Each client: `headers.subscribe` + 20 `scripthash.subscribe`, then 2 mixed reads
 | **Soak test errors / disconnects** | `0` errors; `0` disconnects outside the two deliberate stops (201 kept connections) | `0` disconnects (1 kept connection) |
 | **Soak: an idle kept connection, one ping a minute (22.4 h with no test running)** | median `0.25` ms, p95 `1.1` ms; `24` of 1,334 over 0.5 s (max `5.2` s). A new connection every 100 ms for 23 h got no answer within 2 s `5` times | median `0.37` ms, p95 `1.1` ms; `0` over 0.5 s (max `138` ms) |
 
-Notes: Hematite's 200-client row has a median of 0.19 ms and a p99 of 730 ms (max 2.0 s). A request runs to its end on its server thread, disk reads included,
+Notes: Hematite's 200-client row has a median of 0.19 ms and a p99 of 730 ms (max 2.0 s). In this build a request runs to its end on its server thread, disk reads included,
 so one first read of a long history holds up every other client of that thread: with 16 connections pinging every 5 ms, each cold history of 23,000 to 83,000
 entries on a 17th connection (0.06 to 4.7 s) stalled one of them for its whole length. The same 16-connection load used 2 to 4 of the 4 server threads from run to run.
 Fulcrum was not asked for cold histories over 10,000 entries in the cold pass (its answer for the largest scripts is hundreds of MB); the busy-script line above covers 10k to 52k.

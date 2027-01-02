@@ -21,7 +21,7 @@ pub struct Options {
     /// What the Electrum server greets with.
     banner: str,
     cors: Option<str>,
-    /// How many threads answer requests.
+    /// How many threads answer requests for each server. `READERS` comes on top of that.
     threads: u64,
 }
 
@@ -54,7 +54,8 @@ Usage: hematite [options]
   --electrum-txs-limit N    longest history the Electrum server gives out (500)
   --electrum-banner TEXT    what the Electrum server greets with
   --cors ORIGINS            value of the Access-Control-Allow-Origin header
-  --http-threads N          threads that answer requests, for each of the two servers (4)
+  --http-threads N          threads that answer requests, for each of the two servers (4);
+                            another 16 for each take the slow ones
   --version, --help
 
 Accepted and ignored: -v, --timestamp, --zmq-addr

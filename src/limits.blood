@@ -37,10 +37,16 @@ fn raise_open_files() -> u64 needs { Limits } {
 /// How many of `limit` open files are not for connections.
 fn kept_back(limit: u64) -> u64 { if limit >= 4096 { 1024 } else { limit / 2 } }
 
-/// How many of bitcoind's block files each thread with an index may keep open: together no more
-/// than half of what is kept back.
-fn node_files_each(limit: u64, threads: u64) -> u64 {
-    max_u64(min_u64(kept_back(limit) / 2 / (2 * threads + HELPERS + 2), 32), 1)
+/// How many of bitcoind's block files a server thread and a helper or reader thread may keep open:
+/// all of them together about half of what is kept back. One request goes through the files in their
+/// order, so that only the server threads, which have many short ones, have a use for more than two.
+fn node_files_each(limit: u64, threads: u64) -> (u64, u64) {
+    let half = kept_back(limit) / 2
+    let others = 2 * READERS + HELPERS
+    let few: u64 = if half >= 4 * others { 2 } else { 1 }
+    // The metrics and the store have an index too.
+    let left = half - min_u64(few * others, half)
+    (max_u64(min_u64(left / (2 * threads + 2), 32), 1), few)
 }
 
 /// How many connections each of `threads` REST and `threads` Electrum server threads may have when

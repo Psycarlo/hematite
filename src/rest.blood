@@ -27,15 +27,17 @@ pub linear struct Worker {
     subs: Subs,
     /// Parts of the Merkle tree over all headers, from the first one on.
     chunks: Vec<ChunkRoot>,
+    /// How many requests took too long since the thread last asked which connections are ready.
+    slow: u64,
 }
 
 /// `key` is a secret number.
 pub fn Worker.new(dir: str, node: NodeDir, move site: Site, key: std.crypto.SipKey) -> Worker {
-    Worker { ix: Index.new(dir, node), site: move site, subs: Subs.new(key), chunks: [] }
+    Worker { ix: Index.new(dir, node), site: move site, subs: Subs.new(key), chunks: [], slow: 0 }
 }
 
 pub fn Worker.close(move w: Worker) needs { std.sys.Fs } {
-    let Worker { ix, site: _, subs: _, chunks: _ } = move w
+    let Worker { ix, site: _, subs: _, chunks: _, slow: _ } = move w
     ix.close()
 }
 
@@ -119,6 +121,23 @@ fn Worker.refresh(mut w: Worker, live: std.sync.Mutex<Live>) -> bool needs { std
     w.ix.follow(cat)
 }
 
+/// Gives the next request `TURN_NS`, or no time to wait for the disk after `MAX_SLOW` that took
+/// longer. Without this it may take as long as it has to.
+fn Worker.start_time(mut w: Worker) needs { std.sys.Clock } {
+    w.ix.until = std.sys.Clock.now() + if w.slow < MAX_SLOW { TURN_NS } else { 0 }
+}
+
+/// Gets ready to try something that the index may be too old for, which can mean to wait. False
+/// when it was tried often enough.
+fn Worker.try_again(mut w: Worker, live: std.sync.Mutex<Live>, mut tries: u32) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    while tries < TRIES {
+        tries = tries + 1
+        if w.refresh(live) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
 /// The requests that bitcoind has a part in.
 @derive(Copy, Eq)
 enum Errand {
@@ -146,19 +165,19 @@ fn errand_of(q: Request, p: Vec<str>) -> Option<Errand> {
     .None
 }
 
-/// Answers a request; `None` when `run_errand` has to, because bitcoind can be slow.
+/// Answers a request; `None` when this is not the thread for it. Bitcoind has a part in it, which
+/// can be slow, or the time in `w.ix` is over.
 pub fn Worker.answer(mut w: Worker, live: std.sync.Mutex<Live>, q: Request) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock } {
     let p = path_parts(q.path)
     if w.site.serves == .Rest && errand_of(q, p) is .Some(_) { return .None }
     let tries: u32 = 0
-    while tries < TRIES {
-        tries = tries + 1
-        if !w.refresh(live) {
-            std.sys.Clock.sleep(std.time.millis(1))
-            continue
-        }
+    while w.try_again(live, mut tries) {
         try { return .Some(w.route(live, q, p)?) } catch {
             Stale {} => continue,
+            Slow {} => {
+                w.slow = w.slow + 1
+                return .None
+            },
             Refusal { status, message } => return .Some(text_reply(status, message, .None)),
             Truncated { .. } => break,
             Gone {} => {
@@ -170,7 +189,7 @@ pub fn Worker.answer(mut w: Worker, live: std.sync.Mutex<Live>, q: Request) -> O
     .Some(text_reply(500, "Internal error", .None))
 }
 
-/// Answers the requests that `answer` leaves.
+/// Answers the requests that bitcoind has a part in.
 pub fn Worker.run_errand(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, q: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     try {
         match errand_of(q, path_parts(q.path)) ?? fail not_there("endpoint does not exist") {
@@ -181,7 +200,7 @@ pub fn Worker.run_errand(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, 
     } catch { Refusal { status, message } => text_reply(status, message, .None) }
 }
 
-fn Worker.route(mut w: Worker, live: std.sync.Mutex<Live>, q: Request, p: Vec<str>) -> Reply needs { std.sys.Fs } fails { Refusal, Stale, Truncated, Gone } {
+fn Worker.route(mut w: Worker, live: std.sync.Mutex<Live>, q: Request, p: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Refusal, Stale, Truncated, Gone, Slow } {
     if w.site.serves == .Metrics { return metrics_page(w.ix, live)? }
     let n = p.len()
     let found: Option<Reply> = .None
@@ -245,14 +264,14 @@ fn Worker.get_blocks(w: Worker, p: Vec<str>) -> Option<Reply> fails { Refusal, T
     .Some(json_reply(out, TTL_SHORT))
 }
 
-fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs } fails { Refusal, Truncated, Gone } {
+fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, Truncated, Gone, Slow } {
     let n = p.len()
     let what = if n > 2 { p[2] } else { "" }
     // Only an existing endpoint complains about the hash.
     let short = what == "status" || what == "txids" || what == "header" || what == "raw"
     if !(n == 2 || (n == 3 && short) || (n == 4 && what == "txid") || (n >= 3 && n <= 4 && what == "txs")) { return .None }
     let hash = parse_hash(p[1])?
-    let at = w.ix.find_block(hash)
+    let at = w.ix.find_block(hash)?
     let out = std.bytes.Bytes.new()
     if what == "status" && n == 3 {
         w.ix.push_block_status(mut out, at)
@@ -262,9 +281,11 @@ fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs 
     let nth: u64 = if what == "txid" { parse_number(p[3], ANY) ?? fail bad_request("Invalid number") } else { 0 }
     // Like electrs, these are also there for a block that is not in the chain any more.
     if at is .None && what == "raw" {
+        w.ix.check_read(ANY)?
         return .Some(raw_reply(w.ix.orphaned_block(hash) ?? fail not_there("Block not found"), TTL_LONG))
     }
     if at is .None && (what == "txids" || what == "txid") {
+        w.ix.check_time()?
         let .Some(ids) = w.ix.orphaned_txids(hash) else { fail not_there("Block not found") }
         if what == "txid" {
             if nth >= ids.len() { fail not_there("tx index out of range") }
@@ -279,12 +300,15 @@ fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs 
         return .Some(json_reply(out, TTL_LONG))
     }
     if what == "txids" {
-        w.ix.push_block_txids(mut out, h)
+        w.ix.push_block_txids(mut out, h)?
         return .Some(json_reply(out, TTL_LONG))
     }
     if what == "header" { return .Some(text_reply(200, hex_text(w.ix.header(h)), .Some(TTL_LONG))) }
-    if what == "raw" { return .Some(raw_reply(w.ix.raw_block(h)?, TTL_LONG)) }
     let b = w.ix.block(h)
+    if what == "raw" {
+        w.ix.check_read(b.size.to_u64())?
+        return .Some(raw_reply(w.ix.raw_block(h)?, TTL_LONG))
+    }
     if what == "txid" {
         if nth >= b.txs.to_u64() { fail not_there("tx index out of range") }
         return .Some(text_reply(200, hash_text(w.ix.txid(b.first_tx + nth.to_u32())), .Some(TTL_LONG)))
@@ -296,7 +320,7 @@ fn Worker.get_block(w: Worker, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs 
     let txs: Vec<u32> = []
     for i in from..to { txs.push(b.first_tx + i.to_u32()) }
     let views = w.ix.tx_views(txs)?
-    w.ix.push_txs(mut out, views, w.site.net)
+    w.ix.push_txs(mut out, views, w.site.net)?
     .Some(json_reply(out, w.ix.ttl(at)))
 }
 
@@ -331,7 +355,7 @@ fn pool_views(ix: Index, live: std.sync.Mutex<Live>, key: [u8; 32]) -> Vec<TxVie
     }
 }
 
-fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs } fails { Refusal, Stale, Truncated, Gone } {
+fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, Stale, Truncated, Gone, Slow } {
     let n = p.len()
     let txs = n >= 3 && p[2] == "txs"
     let chain = txs && n >= 4 && p[3] == "chain"
@@ -341,7 +365,7 @@ fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Opti
     let key = script_key(p[0], p[1], w.site.net)?
     let out = std.bytes.Bytes.new()
     if n == 2 {
-        let confirmed = w.ix.stats(live, key)
+        let confirmed = w.ix.stats(live, key)?
         let waiting = live.with { l =>
             l.expect(w.ix)?
             l.pool.stats(Id { raw: key })
@@ -372,13 +396,13 @@ fn Worker.get_script(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Opti
     if !chain { views = pool_views(w.ix, live, key)? }
     if !pool {
         let after: Option<[u8; 32]> = if chain && n == 5 { unhex32(std.bytes.of_str(p[4]), true) } else { .None }
-        for v in move w.ix.tx_views(w.ix.history_page(key, after, CHAIN_PAGE))? { views.push(move v) }
+        for v in move w.ix.tx_views(w.ix.history_page(key, after, CHAIN_PAGE)?)? { views.push(move v) }
     }
-    w.ix.push_txs(mut out, views, w.site.net)
+    w.ix.push_txs(mut out, views, w.site.net)?
     .Some(json_reply(out, TTL_SHORT))
 }
 
-fn Worker.get_tx(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs } fails { Refusal, Stale, Truncated, Gone } {
+fn Worker.get_tx(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<Reply> needs { std.sys.Fs, std.sys.Clock } fails { Refusal, Stale, Truncated, Gone, Slow } {
     let n = p.len()
     let what = if n > 2 { p[2] } else { "" }
     let short = what == "hex" || what == "raw" || what == "status" || what == "merkle-proof" || what == "merkleblock-proof" || what == "outspends"
@@ -392,7 +416,7 @@ fn Worker.get_tx(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<R
         let height: Option<u32> = if spend is .Some(s) { s.height } else { .None }
         return .Some(json_reply(out, w.ix.ttl(height)))
     }
-    let tx = w.ix.find_tx(id)
+    let tx = w.ix.seek_tx(id)?
     let height: Option<u32> = if tx is .Some(t) { .Some(w.ix.height_of(t)) } else { .None }
     let ttl = w.ix.ttl(height)
     if what == "status" {
@@ -401,8 +425,8 @@ fn Worker.get_tx(w: Worker, live: std.sync.Mutex<Live>, p: Vec<str>) -> Option<R
     }
     if what == "merkle-proof" || what == "merkleblock-proof" {
         let t = tx ?? fail not_there("Transaction not found or is unconfirmed")
-        if what == "merkleblock-proof" { return .Some(text_reply(200, hex_text(w.ix.merkle_block(t).view_of()), .Some(ttl))) }
-        w.ix.push_merkle_proof(mut out, t)
+        if what == "merkleblock-proof" { return .Some(text_reply(200, hex_text(w.ix.merkle_block(t)?.view_of()), .Some(ttl))) }
+        w.ix.push_merkle_proof(mut out, t)?
         return .Some(json_reply(out, ttl))
     }
     if what == "raw" || what == "hex" || what == "outspends" {

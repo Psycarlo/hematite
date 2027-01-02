@@ -5,7 +5,7 @@ priv fn test_worker(st: Store) -> Worker needs { std.sys.Fs } {
     let ix = Index.new("/ix", no_node())
     ix.follow(st.cat)
     let site = Site { net: .Regtest, utxos_limit: 2, cors: .None, history_limit: 100, banner: "hello", serves: .Rest }
-    Worker { ix: ix, site: site, subs: Subs.new(std.crypto.SipKey.from_bytes([7; 16])), chunks: [] }
+    Worker { ix: ix, site: site, subs: Subs.new(std.crypto.SipKey.from_bytes([7; 16])), chunks: [], slow: 0 }
 }
 
 /// The status and body of the answer to a GET request.
