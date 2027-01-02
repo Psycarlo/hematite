@@ -74,7 +74,9 @@ pub fn sha256d(data: [u8]) -> [u8; 32] {
     std.crypto.sha256(once)
 }
 
-/// The lowercase hex digit of `n`, which is below 16.
+/// The lowercase hex digit of `n`, which is below 16. Left to itself, the compiler inlines this or not
+/// depending on unrelated code, and hashes take several times as long to print without it.
+@inline(always)
 fn hex_digit(n: u8) -> u8 { if n < 10 { n + '0' } else { n - 10 + 'a' } }
 
 /// Appends `data` as lowercase hex.
