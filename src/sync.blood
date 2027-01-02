@@ -133,9 +133,9 @@ fn publish(mut st: Store, live: std.sync.Mutex<Live>, from_tx: u32) needs { std.
             for tx in from_tx..st.ix.tx_count() { mined.push(Id { raw: st.ix.txid(tx) }) }
         } else {
             for id in l.pool.txs.keys_view() {
-                if st.ix.find_tx(id.raw) is .Some(tx) {
-                    if tx >= from_tx { mined.push(id) }
-                }
+                // All requests wait for this, so it has to do without the older segments, which
+                // may have to be read from the disk.
+                if st.ix.find_tx_from(id.raw, from_tx) is .Some(_) { mined.push(id) }
             }
         }
         l.pool.drop(mined)

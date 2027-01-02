@@ -97,3 +97,31 @@ test "transactions that are mined together leave a shared history at once" {
         assert m.txs.len() == 0 && m.history.len() == 0 && m.spenders.len() == 0
     }
 }
+
+/// What is left of the mempool `pool` after the last block of the small chain, which has two
+/// transactions.
+priv fn left_after_block(dir: str, c: Chain, move pool: Vec<Vec<u8>>) -> Vec<Id> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, Corrupt, Truncated, MissingOutput, Gone } {
+    let st = open_store(dir, no_node())?
+    defer st.close()
+    for i in 0..3 { add(mut st, c.blocks[i])? }
+    let live = std.sync.Mutex.new(Live.new(st.cat)?)
+    defer { let _ = std.sync.Mutex.into_inner(move live) }
+    assert admit(st.ix, live, move pool, ANY_SEQ)
+    let from = st.ix.tx_count()
+    add(mut st, c.blocks[3])?
+    publish(mut st, live, from)
+    live.with { l => l.pool.txs.keys_view().to_vec() }
+}
+
+test "a new block takes its transactions out of the mempool" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.tasks.PoolTasks } {
+        let c = small_chain()
+        let mined = c.raws[7].clone()
+        let other = make_tx([Coin { id: c.ids[4], vout: 0 }], [(49, 0x65)])
+        let id = Id { raw: sha256d(other) }
+        assert left_after_block("/a", c, [mined.clone()])? == []
+        assert left_after_block("/b", c, [other.clone()])? == [id]
+        // The block's transactions are gone through when the mempool has as many.
+        assert left_after_block("/c", c, [mined, other])? == [id]
+    }
+}

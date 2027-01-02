@@ -322,6 +322,18 @@ pub fn Index.find_tx(ix: Index, id: [u8; 32]) -> Option<u32> {
     .None
 }
 
+/// `find_tx` among the transactions from number `from_tx` on. The segments before those are left
+/// alone.
+fn Index.find_tx_from(ix: Index, id: [u8; 32], from_tx: u32) -> Option<u32> {
+    let i = ix.segments.len()
+    while i > 0 {
+        i = i - 1
+        if ix.segments[i].layout.first_tx + ix.segments[i].layout.txs <= from_tx { return .None }
+        if ix.segments[i].find_tx(id) is .Some(tx) { return if tx >= from_tx { .Some(tx) } else { .None } }
+    }
+    .None
+}
+
 /// Transaction `id` of the block at `height`. Two early coinbases are in two blocks each, and
 /// `find_tx` only finds the newer ones.
 pub fn Index.find_tx_at(ix: Index, id: [u8; 32], height: u64) -> Option<u32> {
