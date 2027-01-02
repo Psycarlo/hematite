@@ -16,6 +16,17 @@ test "the log of touched scripts forgets its beginning" {
     assert t.since(t.end()) is .Some(_)
 }
 
+test "whether a script was touched between two positions" {
+    let t = Touched.new()
+    for n in [1u8, 2, 3, 2] { t.add(Short.of([n; 32])) }
+    let two = Short.of([2; 32])
+    assert t.has(two, 0, 2) && t.has(two, 1, 2) && t.has(two, 2, 4)
+    assert !t.has(two, 0, 1) && !t.has(two, 2, 3) && !t.has(two, 4, 4)
+    t.add_everything()
+    // It may have been.
+    assert t.has(Short.of([7; 32]), 4, t.end()) && !t.has(two, t.end(), t.end())
+}
+
 test "subscribers come and go" {
     let s = Subs.new(std.crypto.SipKey.from_bytes([7; 16]))
     // Two scripts that share their first bytes, and one that doesn't.
@@ -48,4 +59,54 @@ test "subscribers come and go" {
     s.leave(b, 10)
     s.leave(c, 13)
     assert s.first.is_empty() && s.free.len() == s.all.len()
+}
+
+/// What a reader thread found out about `script`, when it was asked to look at `seen`.
+priv fn looked_at(script: Id, seen: u64) -> Looked { Looked { script: script, seen: seen, status: .Some(.Ok(.Some(script))) } }
+
+test "scripts that a reader thread looks at" {
+    let s = Subs.new(std.crypto.SipKey.from_bytes([7; 16]))
+    let a = script_no(1)
+    let b = script_no(2)
+    s.seen = 5
+    s.join(a, 10, .None)
+    s.join(b, 10, .None)
+    let .Some(at) = s.find(a) else { assert false; return }
+    s.expect_change(at)
+    s.send_away(at)
+    // It had its turn, and doesn't get another one before the look is done.
+    assert s.next_due() is .None && s.known(a) is .None
+    s.expect_change(at)
+    assert s.next_due() is .None
+    assert s.came_back(looked_at(b, 5)) is .None && s.came_back(looked_at(a, 4)) is .None
+    assert s.came_back(looked_at(a, 5)) == .Some(at)
+    assert s.known(a) == .Some(.None) && s.came_back(looked_at(a, 5)) is .None
+    s.expect_change(at)
+    assert s.next_due() == .Some(at)
+
+    // Its clients leave before its turn. Whoever gets the entry next hears about changes.
+    s.leave(a, 10)
+    assert s.next_due() is .None
+    s.join(a, 10, .None)
+    assert s.find(a) == .Some(at)
+    s.expect_change(at)
+    assert s.next_due() == .Some(at)
+
+    // Nobody waits for it any more, and the entry is another script's.
+    s.send_away(at)
+    s.leave(a, 10)
+    let c = script_no(3)
+    s.join(c, 11, .None)
+    assert s.find(c) == .Some(at) && s.known(c) == .Some(.None)
+    assert s.came_back(looked_at(a, 5)) is .None
+    // Somebody does again, but for a later look.
+    s.join(a, 12, .None)
+    assert s.came_back(looked_at(a, 5)) is .None
+    let .Some(again) = s.find(a) else { assert false; return }
+    s.seen = 6
+    s.expect_change(again)
+    s.send_away(again)
+    assert s.came_back(looked_at(a, 5)) is .None && s.came_back(looked_at(a, 6)) == .Some(again)
+    for (script, fd) in [(a, 12i32), (b, 10), (c, 11)] { s.leave(script, fd) }
+    assert s.first.is_empty() && s.free.len() == s.all.len() && s.next_due() is .None
 }

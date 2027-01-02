@@ -1,0 +1,457 @@
+// Requests that take long, and the threads that they are left to.
+namespace hematite
+
+/// Does what the connection waits for, as another thread would. False when it waits for nothing.
+priv fn help(mut c: Conn, mut w: Worker, live: std.sync.Mutex<Live>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(order) = std.mem.replace(mut c.order, .None) else { return false }
+    assert !order.is_errand()
+    let nobody = Rpc.new(std.sys.SocketAddr.localhost(1), .Given { text: "a:b" })
+    c.finish(w.carry_out(mut nobody, live, move order), .None, 0)
+    true
+}
+
+/// What a client gets for `text` when `w` has no time and `reader` has: the answers, and how many
+/// of them took the reader.
+priv fn slow_chat(mut c: Conn, mut w: Worker, mut reader: Worker, live: std.sync.Mutex<Live>, text: str) -> (str, u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let all = chat(mut c, mut w, live, text)
+    let helped: u64 = 0
+    while c.order is .Some(_) {
+        // Nothing overtakes a request that waits.
+        assert !c.take_one(7, mut w, live, 0) && help(mut c, mut reader, live)
+        helped = helped + 1
+        while c.take_one(7, mut w, live, 0) {}
+        all = std.text.from_utf8_lossy(c.outbox.view_of()).clone()
+    }
+    (all, helped)
+}
+
+/// `text` without the lines that say when it was sent.
+priv fn undated(text: str) -> str {
+    let kept: Vec<str> = []
+    for line in text.split("\r\n") {
+        if !line.starts_with("date: ") { kept.push(line.clone()) }
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn get_line(path: str) -> str { "GET $path HTTP/1.1\r\n\r\n" }
+
+priv fn call_line(method: str, params: str) -> str { "{\"id\":1,\"method\":\"$method\",\"params\":[$params]}" }
+
+test "a slow page is the same from a reader thread" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
+        let chain = small_chain()
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        for i in 0..4 { add(mut st, chain.blocks[i])? }
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        assert admit(st.ix, live, [make_tx([Coin { id: chain.ids[7], vout: 0 }], [(40, 0x61), (30, 0x64)])], ANY_SEQ)
+        let w = test_worker(st)
+        defer w.close()
+        let reader = test_worker(st)
+        defer reader.close()
+        let plain = test_worker(st)
+        defer plain.close()
+        w.ix.until = 0
+
+        let tx = "/tx/${name_of(chain.ids[5])}"
+        let script = script_path(0x61)
+        let block = "/block/${name_of(st.ix.block(2).hash)}"
+        for path in [
+            script.clone(), "$script/txs", "$script/txs/mempool", "$script/txs/chain", "$script/txs/chain/${name_of(chain.ids[5])}", "$script/utxo", "${script_path(0x62)}/utxo",
+            block.clone(), "$block/status", "$block/header", "$block/txs", "$block/raw", "$block/txids", "$block/txid/1",
+            tx.clone(), "$tx/status", "$tx/hex", "$tx/raw", "$tx/outspends", "$tx/outspend/0", "$tx/merkle-proof", "$tx/merkleblock-proof",
+        ] {
+            let text = "${get_line(path)}${get_line("/blocks/tip/height")}"
+            let c = Conn.new(0, 0, false)
+            let (got, helped) = slow_chat(mut c, mut w, mut reader, live, text)
+            let other = Conn.new(0, 0, false)
+            assert helped == 1 && undated(got) == undated(chat(mut other, mut plain, live, text))
+            assert got.ends_with("\r\n\r\n3")
+        }
+        // What never takes long is not left to others.
+        for path in ["/blocks/tip/hash", "/blocks", "/block-height/2", "/mempool", "/mempool/recent", "/fee-estimates", "/nothing"] {
+            let c = Conn.new(0, 0, false)
+            let (_, helped) = slow_chat(mut c, mut w, mut reader, live, get_line(path))
+            assert helped == 0 && c.outbox.len() > 0
+        }
+    }
+}
+
+test "slow Electrum requests are answered in their order" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
+        let chain = small_chain()
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        for i in 0..4 { add(mut st, chain.blocks[i])? }
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+        let reader = test_worker(st)
+        defer reader.close()
+        let plain = test_worker(st)
+        defer plain.close()
+        w.ix.until = 0
+
+        let id = name_of(chain.ids[5])
+        let s = "\"${name_of(script_hash_of(0x61))}\""
+        let many = [
+            call_line(SUBSCRIBE, s), call_line("server.ping", ""), call_line("blockchain.scripthash.get_history", s),
+            call_line("blockchain.headers.subscribe", ""), call_line("blockchain.scripthash.get_balance", s), call_line("blockchain.scripthash.listunspent", s),
+            call_line("blockchain.transaction.get", "\"$id\""), call_line("blockchain.transaction.get_merkle", "\"$id\",2"),
+            call_line("blockchain.transaction.id_from_pos", "2,1,true"), call_line("blockchain.block.headers", "0,4"), call_line("blockchain.block.header", "1,3"),
+            call_line(SUBSCRIBE, "\"x\""), call_line(SUBSCRIBE, s),
+        ]
+        let lines = "${std.text.join(many.to_vec(), "\n")}\n"
+        let batch = "[${std.text.join(many.to_vec(), ",")}]\n"
+        // The status of a script that is watched is known the second time.
+        for (text, want) in [(lines.clone(), 9u64), (batch.clone(), 9), ("$batch$lines", 17)] {
+            let c = Conn.new(0, 0, true)
+            let (got, helped) = slow_chat(mut c, mut w, mut reader, live, text)
+            let other = Conn.new(0, 0, true)
+            assert helped == want && got == chat(mut other, mut plain, live, text)
+            assert c.talk.watching() == 1 && c.talk.tip is .Some(_) && c.talk.looked is .None
+            c.talk.leave_all(7, mut w.subs)
+            other.talk.leave_all(7, mut plain.subs)
+        }
+
+        // A history that is too long is refused all the same.
+        reader.site.history_limit = 1
+        let c = Conn.new(0, 0, true)
+        let (got, _) = slow_chat(mut c, mut w, mut reader, live, "${call_line(SUBSCRIBE, s)}\n")
+        assert got.contains("Too many history entries") && c.talk.watching() == 0
+    }
+}
+
+test "what a server thread leaves to others at once" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.PoolTasks } {
+        let first = small_chain()
+        let outputs: Vec<(u64, u8)> = []
+        // Each takes 14 bytes.
+        for _ in 0..RUN_BYTES / 14 { outputs.push((0, 0x62)) }
+        let big = make_block(1, sha256d(first.blocks[0][0..HEADER_LEN]), [make_coinbase(1, 50, 0x62), make_tx([Coin { id: first.ids[0], vout: 0 }], outputs)])
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        add(mut st, first.blocks[0])?
+        add(mut st, big)?
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+        let raws: Vec<Request> = []
+        for h in 0u32..2 { raws.push(Request { method: "GET", path: "/block/${name_of(st.ix.block(h).hash)}/raw", query: "", body: [] }) }
+        // A big read can't be given up half way.
+        assert w.answer(live, raws[1]) is .Some(_)
+        w.start_time()
+        assert w.answer(live, raws[0]) is .Some(_) && w.answer(live, raws[1]) is .None
+        // After a few that took too long there is no time for another one.
+        w.slow = MAX_SLOW
+        w.start_time()
+        assert w.answer(live, raws[0]) is .None
+    }
+}
+
+test "a slow request that is too long is refused" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        add(mut st, small_chain().blocks[0])?
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+        w.ix.until = 0
+        let junk = "x".repeat(MAX_LENT)
+        let path = "${script_path(0x61)}/txs/chain"
+        let c = Conn.new(0, 0, false)
+        assert chat(mut c, mut w, live, get_line("$path/$junk")).starts_with("HTTP/1.1 413 ")
+        // What no one needs doesn't wait with the request.
+        c = Conn.new(0, 0, false)
+        assert chat(mut c, mut w, live, "GET $path?$junk HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody") == ""
+        let .Some(.Http { request }) = c.order else { assert false; return }
+        assert request.path == path && request.query == "" && request.body.len() == 0
+
+        let s = "\"${name_of(script_hash_of(0x61))}\""
+        c = Conn.new(0, 0, true)
+        assert chat(mut c, mut w, live, "${call_line("blockchain.scripthash.get_history", "$s,\"$junk\"")}\n").contains("request too large")
+        assert c.order is .None && c.waiting is .None
+    }
+}
+
+test "a reader thread that can't open the index" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Fixed, std.sys.MemFs, std.tasks.PoolTasks } {
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        add(mut st, small_chain().blocks[0])?
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+        let reader = test_worker(st)
+        defer reader.close()
+        w.ix.until = 0
+        let ask = "${call_line(SUBSCRIBE, "\"${name_of(script_hash_of(0x61))}\"")}\n"
+        let c = Conn.new(0, 0, true)
+        assert chat(mut c, mut w, live, ask) == ""
+        live.with { l =>
+            l.cat.version = l.cat.version + 1
+            l.cat.segments.push(SegmentRef { id: 9999, from: 1, blocks: 1, bytes: 1 })
+        }
+        // That is no reason to give up the subscribers of a script, as a history that got too long is.
+        assert reader.look(live, Id { raw: script_hash_of(0x61) }, 0).status is .None
+        assert help(mut c, mut reader, live)
+        while c.take_one(7, mut w, live, 0) {}
+        assert std.text.from_utf8_lossy(c.outbox.view_of()).contains("internal error")
+        assert c.talk.looked is .None && c.talk.watching() == 0 && c.waiting is .None
+    }
+}
+
+test "a change that comes while a reader thread looks is not missed" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
+        let chain = small_chain()
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        for i in 0..4 { add(mut st, chain.blocks[i])? }
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let w = test_worker(st)
+        defer w.close()
+        let reader = test_worker(st)
+        defer reader.close()
+        let plain = test_worker(st)
+        defer plain.close()
+        w.ix.until = 0
+        assert w.refresh(live) && plain.refresh(live)
+        let script = Id { raw: script_hash_of(0x61) }
+        let ask = "${call_line(SUBSCRIBE, "\"${name_of(script.raw)}\"")}\n"
+        let before = plain.status(live, script)?
+        // The change comes before the reader looks, or after it, and the server thread has read
+        // about it by the time that the status comes, or not.
+        for (early, read) in [(false, false), (false, true), (true, false), (true, true)] {
+            let c = Conn.new(0, 0, true)
+            // Someone else's script, so that the log is read.
+            w.subs.join(script_no(9), 8, .None)
+            w.subs.read_log(live)
+            assert chat(mut c, mut w, live, ask) == ""
+            let .Some(.Look { script: asked, seen }) = std.mem.replace(mut c.order, .None) else { assert false; return }
+            assert asked == script && seen == w.subs.seen
+            let looked = reader.look(live, script, seen)
+            assert admit(st.ix, live, [make_tx([Coin { id: chain.ids[7], vout: 0 }], [(40, 0x61)])], ANY_SEQ)
+            let after = plain.status(live, script)?
+            assert before != after
+            if early { looked = reader.look(live, script, seen) }
+            if read { w.subs.read_log(live) }
+            c.finish(.Status { looked: looked }, .None, 0)
+            while c.take_one(7, mut w, live, 0) {}
+            let told = if early { after } else { before }
+            assert w.subs.known(script) == if read { .None } else { .Some(told) }
+            w.subs.read_log(live)
+            let .Some(at) = w.subs.next_due() else { assert false; return }
+            assert w.subs.all[at].script == script && w.subs.all[at].status == told
+            w.subs.settle(at)
+            assert w.subs.next_due() is .None
+            live.with { l => l.pool.drop(l.pool.txs.keys_view().to_vec()) }
+            c.talk.leave_all(7, mut w.subs)
+            w.subs.leave(script_no(9), 8)
+        }
+        // Without a change there is nothing more to do.
+        let c = Conn.new(0, 0, true)
+        let (got, helped) = slow_chat(mut c, mut w, mut reader, live, ask)
+        assert helped == 1 && got.contains("\"result\":\"") && w.subs.next_due() is .None
+    }
+}
+
+shareable service Ending { fn end() }
+
+/// Ends the server threads, which go on until waiting fails: that is after `end`.
+layer EndingPoll: std.sys.Poll, Ending needs { std.sys.Poll } {
+    let over: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    fn end() { std.sync.Shared.with_mutex(over) { mut x => x = true } }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if std.sync.Shared.with_mutex(over, { mut x => x }) { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { std.sys.Poll.deregister(mut p, fd)? }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+/// A disk that takes its time for every read from bitcoind's files, longer than a turn.
+layer SlowDisk: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.millis(3))
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+/// A clock that is 3 milliseconds further every time it's looked at, so that no time is enough.
+layer HastyClock: std.sys.Clock needs { std.sys.Clock } {
+    let looks: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn now() -> u64 {
+        let n = std.sync.Shared.with_mutex(looks) { mut x =>
+            x = x + 1
+            x
+        }
+        std.sys.Clock.now() + n * 3000000
+    }
+    ..
+}
+
+/// Connects, and sends `text`.
+priv fn dial(addr: std.sys.SocketAddr, text: str) -> i32 needs { std.sys.Net } {
+    try {
+        let s = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.send(s, std.bytes.of_str(text)) ?? ()
+        std.os.into_raw(move s)
+    } catch { std.sys.IoError { .. } => -1 }
+}
+
+/// What the server sends on the connection until there are `lines` of it, or it is closed.
+priv fn hear(fd: i32, lines: u64) -> str needs { std.sys.Net } {
+    let inbox = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(inbox.view_of()).clone()
+        if text.ends_with("\n") && text.lines().len() >= lines { return text }
+        match read_once(fd, mut inbox) {
+            .Some(n) => if n == 0 { return text },
+            .Later => (),
+            .Failed => return text,
+        }
+    }
+}
+
+/// What the server sends on a new connection for `text`, as `hear` has it.
+priv fn ask_once(addr: std.sys.SocketAddr, text: str, lines: u64) -> str needs { std.sys.Net } {
+    let fd = dial(addr, text)
+    defer { close_raw(fd) }
+    hear(fd, lines)
+}
+
+priv fn close_line(path: str) -> str { "GET $path HTTP/1.1\r\nConnection: close\r\n\r\n" }
+
+/// A worker over the index in "/ix" and the blocks in "/n".
+priv fn node_worker(serves: Service) -> Worker {
+    let site = Site { net: .Regtest, utxos_limit: 2, cors: .None, history_limit: 100, banner: "", serves: serves }
+    Worker.new("/ix", some_node("/n"), move site, std.crypto.SipKey.from_bytes([7; 16]))
+}
+
+priv fn drop_wakers(move ears: std.sync.Mutex<Vec<std.sys.Waker>>) {
+    for x in move std.sync.Mutex.into_inner(move ears) { std.sys.Waker.release(move x) }
+}
+
+/// Runs a server thread over the index in "/ix" and the blocks in "/n", and has a client send it
+/// `text`. `alone` runs when that is in `reads`, which no thread looks at yet. `helped` runs with a
+/// reader thread, and gets the client's connection.
+priv fn with_server(serves: Service, live: std.sync.Mutex<Live>, reads: std.sync.Channel<Job>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, text: str, alone: (std.sys.SocketAddr) -> (), helped: (i32) -> ()) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Ending } fails { std.sys.IoError } {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(1)
+    defer { drop_jobs(move jobs) }
+    let done: std.sync.Mutex<Vec<Done>> = std.sync.Mutex.new([])
+    defer { let _ = std.sync.Mutex.into_inner(move done) }
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    std.sys.Net.set_nonblocking(l, true) ?? ()
+    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l) ?? 0)
+    let listener = std.os.into_raw(move l)
+    defer { close_raw(listener) }
+    scope {
+        let server = fork {
+            let w = node_worker(serves)
+            try { serve(listener, 0, 16, jobs, reads, done, ears, mut w, live)? } catch { std.sys.IoError { .. } => () }
+            w.close()
+        }
+        let client = dial(addr, text)
+        while std.sync.Channel.len(reads) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        alone(addr)
+        let reader = fork {
+            let w = node_worker(serves)
+            let r = Rpc.new(std.sys.SocketAddr.localhost(1), .Given { text: "a:b" })
+            run_orders(reads, done, ears, mut w, mut r, live)
+            w.close()
+        }
+        helped(client)
+        close_raw(client)
+        std.sync.Channel.close(reads)
+        Ending.end()
+        // Wakes the thread, which waits for a second otherwise.
+        close_raw(dial(addr, ""))
+        std.tasks.Task.join_ok(move server)
+        std.tasks.Task.join_ok(move reader)
+    }
+}
+
+test "others are answered while a page waits for the disk" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, EndingPoll, std.sys.Clock.Live, std.sys.MemFs, SlowDisk, std.tasks.PoolTasks } {
+        let blocks = spending_chain(60)
+        put_blocks("/n", blocks, 25, TEST_MASK)?
+        let st = open_store("/ix", some_node("/n"))?
+        defer st.close()
+        add_some(mut st, blocks, 0, 60, 60, .Some("/n"))?
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let reads: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer { drop_jobs(move reads) }
+        let ears: std.sync.Mutex<Vec<std.sys.Waker>> = std.sync.Mutex.new([])
+        defer { drop_wakers(move ears) }
+        let plain = node_worker(.Rest)
+        defer plain.close()
+        let ask = close_line("${script_path(0x62)}/txs")
+        let c = Conn.new(0, 0, false)
+        let want = chat(mut c, mut plain, live, ask)
+        assert want.len() > 1000
+        let quick: Vec<str> = []
+        let left: u64 = 0
+        let got = ""
+        with_server(.Rest, live, reads, ears, ask, { addr =>
+            // Nobody takes the order, so the page can't be there before these.
+            for _ in 0..20 { quick.push(ask_once(addr, close_line("/blocks/tip/height"), ANY)) }
+            left = std.sync.Channel.len(reads)
+        }) { client => got = hear(client, ANY) }?
+        assert left == 1 && undated(got) == undated(want)
+        for text in quick { assert text.ends_with("\r\n\r\n59") }
+    }
+}
+
+test "subscribers get their news while others are answered" {
+    provide { std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, EndingPoll, std.sys.Clock.Live, HastyClock, std.sys.MemFs, std.tasks.PoolTasks } {
+        let chain = small_chain()
+        let st = open_store("/ix", no_node())?
+        defer st.close()
+        for i in 0..4 { add(mut st, chain.blocks[i])? }
+        let live = std.sync.Mutex.new(Live.new(st.cat)?)
+        defer { let _ = std.sync.Mutex.into_inner(move live) }
+        let reads: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer { drop_jobs(move reads) }
+        let ears: std.sync.Mutex<Vec<std.sys.Waker>> = std.sync.Mutex.new([])
+        defer { drop_wakers(move ears) }
+        let plain = test_worker(st)
+        defer plain.close()
+        let script = Id { raw: script_hash_of(0x61) }
+        let before = plain.status(live, script)?
+        let ask = "${call_line(SUBSCRIBE, "\"${name_of(script.raw)}\"")}\n"
+        let pong = ""
+        let said: Vec<str> = []
+        let taken = false
+        with_server(.Electrum, live, reads, ears, ask, { addr =>
+            pong = ask_once(addr, "${call_line("server.ping", "")}\n", 1)
+        }) { client =>
+            said.push(hear(client, 1))
+            taken = admit(st.ix, live, [make_tx([Coin { id: chain.ids[7], vout: 0 }], [(40, 0x61)])], ANY_SEQ)
+            wake_all(ears)
+            said.push(hear(client, 1))
+        }?
+        let after = plain.status(live, script)?
+        assert taken && before != after
+        assert pong == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":null}\n"
+        let .Some(first) = before else { assert false; return }
+        assert said[0] == "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":\"${hex_text(first.raw)}\"}\n"
+        assert said[1] == std.text.from_utf8_lossy(status_news(script, after).view_of())
+    }
+}

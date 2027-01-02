@@ -88,18 +88,22 @@ pub fn Index.push_block_status(ix: Index, mut out: std.bytes.Bytes, height: Opti
     out.push_byte('}')
 }
 
-fn Index.block_txids(ix: Index, height: u32) -> Vec<[u8; 32]> {
+fn Index.block_txids(ix: Index, height: u32) -> Vec<[u8; 32]> needs { std.sys.Clock } fails { Slow } {
     let b = ix.block(height)
     let out: Vec<[u8; 32]> = Vec.with_capacity(b.txs.to_u64())
-    for tx in b.first_tx..b.first_tx + b.txs { out.push(ix.txid(tx)) }
+    for tx in b.first_tx..b.first_tx + b.txs {
+        ix.check_row((tx - b.first_tx).to_u64(), TX_ROW)?
+        out.push(ix.txid(tx))
+    }
     out
 }
 
-pub fn Index.push_block_txids(ix: Index, mut out: std.bytes.Bytes, height: u32) {
+pub fn Index.push_block_txids(ix: Index, mut out: std.bytes.Bytes, height: u32) needs { std.sys.Clock } fails { Slow } {
     let b = ix.block(height)
     out.reserve(b.txs.to_u64() * 67 + 2)
     out.push_byte('[')
     for tx in b.first_tx..b.first_tx + b.txs {
+        ix.check_row((tx - b.first_tx).to_u64(), TX_ROW)?
         if tx > b.first_tx { out.push_byte(',') }
         push_quoted_hash(mut out, ix.txid(tx))
     }
@@ -148,11 +152,11 @@ fn merkle_branch(levels: Vec<Vec<[u8; 32]>>, pos: u64) -> Vec<[u8; 32]> {
     out
 }
 
-pub fn Index.push_merkle_proof(ix: Index, mut out: std.bytes.Bytes, tx: u32) {
+pub fn Index.push_merkle_proof(ix: Index, mut out: std.bytes.Bytes, tx: u32) needs { std.sys.Clock } fails { Slow } {
     let height = ix.height_of(tx)
     let pos = (tx - ix.block(height).first_tx).to_u64()
     out.push_str("{\"block_height\":$height,\"merkle\":")
-    push_hashes(mut out, merkle_branch(merkle_levels(ix.block_txids(height)), pos))
+    push_hashes(mut out, merkle_branch(merkle_levels(ix.block_txids(height)?), pos))
     out.push_str(",\"pos\":$pos}")
 }
 
@@ -170,10 +174,10 @@ fn partial_tree(levels: Vec<Vec<[u8; 32]>>, level: u64, node: u64, target: u64, 
 }
 
 /// The serialized `merkleblock` message that proves transaction `tx`.
-pub fn Index.merkle_block(ix: Index, tx: u32) -> std.bytes.Bytes {
+pub fn Index.merkle_block(ix: Index, tx: u32) -> std.bytes.Bytes needs { std.sys.Clock } fails { Slow } {
     let height = ix.height_of(tx)
     let b = ix.block(height)
-    let levels = merkle_levels(ix.block_txids(height))
+    let levels = merkle_levels(ix.block_txids(height)?)
     let bits: Vec<bool> = []
     let hashes = std.bytes.Bytes.new()
     partial_tree(levels, levels.len() - 1, 0, (tx - b.first_tx).to_u64(), mut bits, mut hashes)
@@ -246,7 +250,7 @@ fn held_output(raw: [u8], o: TxOut) -> Prevout { Prevout { value: o.value, scrip
 /// The transactions with the numbers `txs`, which are all different, in the same order. Whatever
 /// they need is read once, in the order in which the files have it, and not at all when it is in
 /// one of them.
-pub fn Index.tx_views(ix: Index, txs: Vec<u32>) -> Vec<TxView> needs { std.sys.Fs } fails { Truncated, Gone } {
+pub fn Index.tx_views(ix: Index, txs: Vec<u32>) -> Vec<TxView> needs { std.sys.Fs, std.sys.Clock } fails { Truncated, Gone, Slow } {
     let own: Vec<Want> = Vec.with_capacity(txs.len())
     let raws: Vec<Vec<u8>> = Vec.with_capacity(txs.len())
     for i in 0..txs.len() {
@@ -259,6 +263,7 @@ pub fn Index.tx_views(ix: Index, txs: Vec<u32>) -> Vec<TxView> needs { std.sys.F
     let next: Option<TxPlace> = .None
     let i: u64 = 0
     while i < own.len() {
+        ix.check_time()?
         next = ix.fill_run(mut run, own, i, next ?? ix.place(own[i].tx()))
         ix.read_run(run, mut got)?
         for n in 0..run.places.len() {
@@ -283,7 +288,7 @@ pub fn Index.tx_views(ix: Index, txs: Vec<u32>) -> Vec<TxView> needs { std.sys.F
         for k in 0..views[v].tx.inputs.len() {
             let input = views[v].tx.inputs[k]
             if input.is_null(views[v].raw) { continue }
-            let .Some(tx) = ix.find_tx(input.prev_txid(views[v].raw)) else { continue }
+            let .Some(tx) = ix.seek_tx(input.prev_txid(views[v].raw))? else { continue }
             let vout = input.prev_vout(views[v].raw)
             let .Some(w) = find_want(own, tx) else {
                 wants.push(Want { key: spend_key(tx, vout), view: v, input: k })
@@ -299,6 +304,7 @@ pub fn Index.tx_views(ix: Index, txs: Vec<u32>) -> Vec<TxView> needs { std.sys.F
     next = .None
     i = 0
     while i < wants.len() {
+        ix.check_time()?
         next = ix.fill_run(mut run, wants, i, next ?? ix.place(wants[i].tx()))
         ix.read_run(run, mut got)?
         for n in 0..run.places.len() {
@@ -315,7 +321,7 @@ pub fn Index.tx_views(ix: Index, txs: Vec<u32>) -> Vec<TxView> needs { std.sys.F
     views
 }
 
-pub fn Index.tx_view(ix: Index, tx: u32) -> TxView needs { std.sys.Fs } fails { Truncated, Gone } {
+pub fn Index.tx_view(ix: Index, tx: u32) -> TxView needs { std.sys.Fs, std.sys.Clock } fails { Truncated, Gone, Slow } {
     let views = ix.tx_views([tx])?
     views.pop() ?? fail Truncated { at: 0 }
 }
@@ -338,8 +344,8 @@ fn Mempool.raw_tx(m: Mempool, id: Id) -> Option<Vec<u8>> {
 }
 
 /// The transaction `id`: from the chain, the mempool, or a block that was reorganized away.
-pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<TxView> needs { std.sys.Fs } fails { Stale, Truncated, Gone } {
-    if ix.find_tx(id) is .Some(tx) { return .Some(ix.tx_view(tx)?) }
+pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<TxView> needs { std.sys.Fs, std.sys.Clock } fails { Stale, Truncated, Gone, Slow } {
+    if ix.seek_tx(id)? is .Some(tx) { return .Some(ix.tx_view(tx)?) }
     let pooled = live.with { l =>
         l.expect(ix)?
         l.pool.tx_view(Id { raw: id })?
@@ -355,7 +361,8 @@ pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<
             continue
         }
         let prev = t.inputs[i].outpoint(raw)
-        let found = ix.output(prev)?
+        let found: Option<Prevout> = .None
+        if ix.seek_tx(prev.id)? is .Some(tx) { found = ix.output_of(tx, prev.vout)? }
         if found is .None { found = live.with { l => l.pool.output(prev) } }
         prevouts.push(move found)
     }
@@ -363,8 +370,11 @@ pub fn find_view(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<
 }
 
 /// The raw bytes of the transaction `id`, from wherever `find_view` has it.
-pub fn find_raw(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Stale, Gone } {
-    if ix.find_tx(id) is .Some(tx) { return .Some(ix.raw_tx(tx)?) }
+pub fn find_raw(ix: Index, live: std.sync.Mutex<Live>, id: [u8; 32]) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { Stale, Gone, Slow } {
+    if ix.seek_tx(id)? is .Some(tx) {
+        ix.check_time()?
+        return .Some(ix.raw_tx(tx)?)
+    }
     let pooled = live.with { l =>
         l.expect(ix)?
         l.pool.raw_tx(Id { raw: id })
@@ -459,9 +469,11 @@ pub fn Index.push_tx(ix: Index, mut out: std.bytes.Bytes, v: TxView, net: Networ
     out.push_byte('}')
 }
 
-pub fn Index.push_txs(ix: Index, mut out: std.bytes.Bytes, all: Vec<TxView>, net: Network) {
+pub fn Index.push_txs(ix: Index, mut out: std.bytes.Bytes, all: Vec<TxView>, net: Network) needs { std.sys.Clock } fails { Slow } {
     out.push_byte('[')
     for i in 0..all.len() {
+        // No reads here, but some have thousands of inputs and outputs.
+        ix.check_time()?
         if i > 0 { out.push_byte(',') }
         ix.push_tx(mut out, all[i], net)
     }
@@ -475,12 +487,12 @@ pub fn Index.push_txs(ix: Index, mut out: std.bytes.Bytes, all: Vec<TxView>, net
 pub struct Spend { id: [u8; 32], vin: u32, height: Option<u32> }
 
 /// What spends each of `prevs`, in the same order.
-pub fn find_spends(ix: Index, live: std.sync.Mutex<Live>, prevs: Vec<OutPoint>) -> Vec<Option<Spend>> fails { Stale } {
+pub fn find_spends(ix: Index, live: std.sync.Mutex<Live>, prevs: Vec<OutPoint>) -> Vec<Option<Spend>> needs { std.sys.Clock } fails { Stale, Slow } {
     let out: Vec<Option<Spend>> = Vec.with_capacity(prevs.len())
     for prev in prevs {
         let found: Option<Spend> = .None
-        if ix.find_tx(prev.id) is .Some(tx) {
-            if ix.spender(tx, prev.vout) is .Some((by, vin)) {
+        if ix.seek_tx(prev.id)? is .Some(tx) {
+            if ix.spender(tx, prev.vout)? is .Some((by, vin)) {
                 found = .Some(Spend { id: ix.txid(by), vin: vin, height: .Some(ix.height_of(by)) })
             }
         }
@@ -522,15 +534,15 @@ fn history_order(a: HistoryTx, b: HistoryTx) -> std.Ordering {
 
 /// Confirmed transactions of the script, newest first: up to `limit` of them, from the one after
 /// `after` on. An `after` that is not in the history gives none.
-pub fn Index.history_page(ix: Index, script_hash: [u8; 32], after: Option<[u8; 32]>, limit: u64) -> Vec<u32> {
+pub fn Index.history_page(ix: Index, script_hash: [u8; 32], after: Option<[u8; 32]>, limit: u64) -> Vec<u32> needs { std.sys.Clock } fails { Slow } {
     let out: Vec<u32> = []
-    let ranges = ix.history(script_hash, 0)
+    let ranges = ix.history(script_hash, 0)?
     if ranges.len() == 0 { return out }
     let r = ranges.len() - 1
     let at = ranges[r].to
     let skip: Option<u32> = .None
     if after is .Some(id) {
-        let .Some(tx) = ix.find_tx(id) else { return out }
+        let .Some(tx) = ix.seek_tx(id)? else { return out }
         let s = segment_of_tx(ix.segments, tx)
         while r > 0 && ranges[r].segment > s { r = r - 1 }
         if ranges[r].segment != s { return out }
@@ -554,6 +566,7 @@ pub fn Index.history_page(ix: Index, script_hash: [u8; 32], after: Option<[u8; 3
         let from = ix.segments[s].layout.row_bound(ix.segments[s].table.view_of(), ranges[r].from, at, first)
         let group: Vec<HistoryTx> = []
         for i in from..at {
+            ix.check_round(i - from, ROUNDS)?
             let row = ix.history_row(s, i)
             let n = group.len()
             if n > 0 && group[n - 1].tx == row.tx {
@@ -593,7 +606,7 @@ pub fn Mempool.history_page(m: Mempool, script: Id, limit: u64) -> Vec<Id> {
 pub struct Stats { txs: u64, funded: u64, spent: u64, funded_sum: u64, spent_sum: u64 }
 
 /// What the script's confirmed history adds up to.
-pub fn Index.stats(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32]) -> Stats {
+pub fn Index.stats(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32]) -> Stats needs { std.sys.Clock } fails { Slow } {
     let key = Id { raw: script_hash }
     let s = Stats { txs: 0, funded: 0, spent: 0, funded_sum: 0, spent_sum: 0 }
     let from_tx: u32 = 0
@@ -604,10 +617,11 @@ pub fn Index.stats(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32])
         }
     }
     let rows: u64 = 0
-    for r in ix.history(script_hash, from_tx) {
+    for r in ix.history(script_hash, from_tx)? {
         rows = rows + r.to - r.from
         let last: Option<u32> = .None
         for i in r.from..r.to {
+            ix.check_row(i - r.from, HISTORY_ROW)?
             let row = ix.history_row(r.segment, i)
             if last != .Some(row.tx) { s.txs = s.txs + 1 }
             last = .Some(row.tx)
@@ -649,7 +663,7 @@ pub struct Utxo { prev: OutPoint, value: u64, height: Option<u32> }
 
 /// The outputs of the script that are unspent at the tip; `None` when there were more than `limit`
 /// of them at any time.
-fn Index.open_outputs(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Option<Vec<OpenOutput>> {
+fn Index.open_outputs(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Option<Vec<OpenOutput>> needs { std.sys.Clock } fails { Slow } {
     let key = Id { raw: script_hash }
     let coins: Map<u64, OpenOutput> = Map.new()
     let from_tx: u32 = 0
@@ -661,10 +675,13 @@ fn Index.open_outputs(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 3
         }
     }
     let rows: u64 = 0
-    for r in ix.history(script_hash, from_tx) {
+    for r in ix.history(script_hash, from_tx)? {
         rows = rows + r.to - r.from
         let at = r.from
+        let blocks: u64 = 0
         while at < r.to {
+            ix.check_round(blocks, ROUNDS)?
+            blocks = blocks + 1
             // Within a block, every output counts before any spend, as in electrs.
             let b = ix.block(ix.height_of(ix.history_row(r.segment, at).tx))
             let end = at
@@ -701,8 +718,8 @@ fn Index.is_replaced(ix: Index, tx: u32) -> bool { ix.find_tx(ix.txid(tx)) != .S
 
 /// The script's confirmed unspent outputs, oldest first. Refuses a script that had more than
 /// `limit` of them at any time.
-fn Index.utxos(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails { Refusal } {
-    let .Some(left) = ix.open_outputs(live, script_hash, limit) else { fail bad_request("Too many history entries") }
+fn Index.utxos(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> needs { std.sys.Clock } fails { Refusal, Slow } {
+    let .Some(left) = ix.open_outputs(live, script_hash, limit)? else { fail bad_request("Too many history entries") }
     left.sort_unstable_by { a, b =>
         let x = spend_key(a.tx, a.vout)
         let y = spend_key(b.tx, b.vout)
@@ -710,6 +727,7 @@ fn Index.utxos(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], lim
     }
     let out: Vec<Utxo> = Vec.with_capacity(left.len())
     for c in left {
+        ix.check_round(out.len(), ROUNDS)?
         let height = ix.height_of(c.tx)
         if (height == REPLACED_COINBASES[0] || height == REPLACED_COINBASES[1]) && ix.is_replaced(c.tx) { continue }
         out.push(Utxo { prev: OutPoint { id: ix.txid(c.tx), vout: c.vout }, value: c.value, height: .Some(height) })
@@ -718,7 +736,7 @@ fn Index.utxos(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], lim
 }
 
 /// The script's unspent outputs, the mempool taken into account.
-pub fn find_utxos(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> fails { Stale, Refusal } {
+pub fn find_utxos(ix: Index, live: std.sync.Mutex<Live>, script_hash: [u8; 32], limit: u64) -> Vec<Utxo> needs { std.sys.Clock } fails { Stale, Refusal, Slow } {
     let confirmed = ix.utxos(live, script_hash, limit)?
     live.with { l =>
         l.expect(ix)?

@@ -4,6 +4,10 @@ namespace hematite
 /// The most answers to the requests in one array, in bytes. The rest are refused.
 const MAX_ANSWERS: u64 = 16777216
 
+/// The longest request that a reader thread gets, in bytes, because every connection may have one
+/// waiting there. Only nonsense is longer.
+const MAX_LENT: u64 = 4096
+
 /// The most news a client may leave unread, in bytes.
 const MAX_UNREAD: u64 = 4194304
 
@@ -34,9 +38,9 @@ struct Conn {
     more: bool,
     /// `again` has it.
     queued: bool,
-    /// A request that a helper thread has to answer, until the thread gets it.
-    errand: Option<Order>,
-    /// A helper thread works on the reply; this is what happens to the connection after it.
+    /// What another thread has to do before the connection can go on, until that is asked for.
+    order: Option<Order>,
+    /// Another thread works on the reply; this is what happens to the connection after it.
     waiting: Option<Link>,
     /// Closes after `outbox` is written.
     last: bool,
@@ -64,7 +68,7 @@ fn Conn.new(serial: u64, now: u64, electrum: bool) -> Conn {
         continued: false,
         more: false,
         queued: false,
-        errand: .None,
+        order: .None,
         waiting: .None,
         last: false,
         drained: false,
@@ -138,6 +142,7 @@ fn Conn.write_out(mut c: Conn, fd: i32, now: u64) -> Step needs { std.sys.Net } 
 
 /// Deals with the first request in `inbox` when it is whole. False when there is nothing to write.
 fn Conn.take_one(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if c.waiting is .Some(_) { return false }
     if c.electrum { return c.take_call(fd, mut w, live, now) }
     if c.inbox.len() == 0 || c.inbox.len() < c.progress.need { return false }
     match parse_request(c.inbox.view_of(), mut c.progress) {
@@ -161,13 +166,21 @@ fn Conn.take_one(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>
             c.body = false
             c.continued = false
             c.last = link == .Close
-            let .Some(r) = w.answer(live, request) else {
-                c.errand = .Some(.Http { request: request })
-                c.waiting = .Some(link)
-                c.since = now
-                return false
+            if w.answer(live, request) is .Some(r) {
+                push_reply(mut c.outbox, r, w.site.cors, link, request.method == "HEAD")
+                return true
             }
-            push_reply(mut c.outbox, r, w.site.cors, link, request.method == "HEAD")
+            if errand_of(request, path_parts(request.path)) is .None {
+                // Only errands have a use for these.
+                request.query = ""
+                request.body = []
+                if request.path.len() > MAX_LENT {
+                    push_reply(mut c.outbox, text_reply(413, "Request too large", .None), w.site.cors, link, false)
+                    return true
+                }
+            }
+            c.wait_for(.Http { request: request }, link, now)
+            return false
         },
     }
     true
@@ -175,7 +188,6 @@ fn Conn.take_one(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>
 
 /// Answers the next request of an Electrum client. False when that has to wait.
 fn Conn.take_call(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, now: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    if c.waiting is .Some(_) { return false }
     if c.talk.at == c.talk.calls.len() { return c.take_line(now) }
     let raw = std.mem.replace(mut c.talk.calls[c.talk.at], [])
     c.talk.at = c.talk.at + 1
@@ -185,16 +197,26 @@ fn Conn.take_call(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live
             if c.talk.answers.len() > MAX_ANSWERS {
                 c.say(fault_text(call.id, Fault { code: 1, message: "response too large" }))
             } else if call.is_errand() {
-                c.errand = .Some(.Electrum { call: call })
-                c.waiting = .Some(.Keep)
-                c.since = now
+                c.wait_for(.Electrum { call: call }, .Keep, now)
                 return false
+            } else if c.talk.answer(fd, mut w, live, call) is .Some(text) {
+                c.say(text)
+            } else if raw.len() > MAX_LENT {
+                c.say(fault_text(call.id, Fault { code: 1, message: "request too large" }))
             } else {
-                c.say(c.talk.answer(fd, mut w, live, call))
+                c.wait_for(c.talk.pass_on(move raw, move call, w.subs), .Keep, now)
+                return false
             }
         },
     }
     true
+}
+
+/// Leaves `order` to another thread. After it the connection goes on with `link`.
+fn Conn.wait_for(mut c: Conn, move order: Order, link: Link, now: u64) {
+    c.order = .Some(move order)
+    c.waiting = .Some(link)
+    c.since = now
 }
 
 /// Finds the requests in the next line. False when there is no whole line, or the client is not one
@@ -261,12 +283,15 @@ fn Conn.tell(mut c: Conn, news: std.bytes.Bytes) -> bool {
     true
 }
 
-/// Sends what a helper thread answered.
-fn Conn.finish(mut c: Conn, r: Reply, cors: Option<str>, now: u64) needs { std.sys.Clock } {
+/// Goes on with what another thread found out for the connection.
+fn Conn.finish(mut c: Conn, move found: Found, cors: Option<str>, now: u64) needs { std.sys.Clock } {
     let .Some(link) = c.waiting else { return }
     c.waiting = .None
     c.since = now
-    if c.electrum { c.say(r.body) } else { push_reply(mut c.outbox, r, cors, link, false) }
+    match move found {
+        .Answer { reply } => if c.electrum { c.say(reply.body) } else { push_reply(mut c.outbox, reply, cors, link, false) },
+        .Status { looked } => c.talk.looked = .Some(looked),
+    }
 }
 
 /// Writes and answers until the connection has to wait, or its turn is over. False when the
@@ -300,6 +325,7 @@ fn Conn.drive(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, n
             c.more = true
             return true
         }
+        w.start_time()
         if !c.take_one(fd, mut w, live, now) { return c.waiting is .Some(_) || !c.ended }
         continue(answered + 1)
     }
@@ -326,28 +352,52 @@ fn Conn.on_event(mut c: Conn, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>
     c.drive(fd, mut w, live, now)
 }
 
-/// A request that bitcoind has a part in.
-pub enum Order { Http { request: Request }, Electrum { call: Call } }
+/// What a server thread leaves to another one, so that its other connections don't have to wait.
+pub enum Order {
+    Http { request: Request }
+    Electrum { call: Call }
+    /// Finding out the status of a script. `seen` is for `Looked`.
+    Look { script: Id, seen: u64 }
+}
 
-/// An order on its way to a helper thread.
+/// Whether bitcoind has a part in it. Helper threads get those orders, and reader threads the
+/// ones that only take long.
+fn Order.is_errand(o: Order) -> bool {
+    match o {
+        .Http { request } => errand_of(request, path_parts(request.path)) is .Some(_),
+        .Electrum { call } => call.is_errand(),
+        .Look { .. } => false,
+    }
+}
+
+/// A connection, told from others that had the same descriptor.
+@derive(Copy)
+pub struct Client { fd: i32, serial: u64 }
+
+/// An order on its way to another thread.
 pub struct Job {
-    /// Which server thread wants the reply, and for which of its connections.
+    /// Which server thread wants the result, and for which of its connections; `None` for news.
     server: u64,
-    fd: i32,
-    serial: u64,
+    client: Option<Client>,
     order: Order,
     waker: std.sys.Waker,
 }
 
-/// The reply to a `Job`.
-pub struct Done { server: u64, fd: i32, serial: u64, reply: Reply }
+/// What comes of an `Order`.
+pub enum Found { Answer { reply: Reply }, Status { looked: Looked } }
 
-/// Undoes a job that no helper thread gets.
+/// The result of a `Job`.
+pub struct Done { server: u64, client: Option<Client>, found: Found }
+
+/// Undoes a job that no thread gets.
 pub fn drop_job(move j: Job) -> Order {
-    let Job { server: _, fd: _, serial: _, order, waker } = move j
+    let Job { server: _, client: _, order, waker } = move j
     std.sys.Waker.release(move waker)
     order
 }
+
+/// Undoes the jobs that are left in `jobs`.
+pub fn drop_jobs(move jobs: std.sync.Channel<Job>) { std.sync.Channel.close_drain(move jobs) { move j => { let _ = drop_job(move j) } } }
 
 /// Wakes the threads that have subscribers to tell.
 pub fn wake_all(ears: std.sync.Mutex<Vec<std.sys.Waker>>) {
@@ -356,21 +406,33 @@ pub fn wake_all(ears: std.sync.Mutex<Vec<std.sys.Waker>>) {
     }
 }
 
-/// Answers the requests that bitcoind has a part in, so that it can't hold up the others.
-pub fn run_errands(jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Does an order, however long that takes.
+fn Worker.carry_out(mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>, move order: Order) -> Found needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move order {
+        // Without a limit on the time, `answer` only leaves errands.
+        .Http { request } => .Answer { reply: w.answer(live, request) ?? w.run_errand(mut r, live, request) },
+        .Electrum { call } => {
+            if call.is_errand() { return .Answer { reply: json_reply(w.run_call(mut r, live, call), 0) } }
+            let nobody = Talk.new()
+            .Answer { reply: json_reply(nobody.answer(-1, mut w, live, call) ?? fault_text(call.id, internal_error()), 0) }
+        },
+        .Look { script, seen } => .Status { looked: w.look(live, script, seen) },
+    }
+}
+
+/// Does the orders that come in `jobs`.
+pub fn run_orders(jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, mut w: Worker, mut r: Rpc, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while true {
         match std.sync.Channel.recv_timeout(jobs, 5 * SECOND) {
             .Ok(job) => {
-                let Job { server, fd, serial, order, waker } = move job
-                let reply = match order {
-                    .Http { request } => w.run_errand(mut r, live, request),
-                    .Electrum { call } => json_reply(w.run_call(mut r, live, call), 0),
-                }
-                done.with { all => all.push(Done { server: server, fd: fd, serial: serial, reply: reply }) }
+                let Job { server, client, order, waker } = move job
+                let errand = order.is_errand()
+                let found = w.carry_out(mut r, live, move order)
+                done.with { all => all.push(Done { server: server, client: client, found: found }) }
                 std.sys.Waker.wake(waker)
                 std.sys.Waker.release(move waker)
                 // It may have brought a new transaction.
-                wake_all(ears)
+                if errand { wake_all(ears) }
             },
             // Lets go of index files that are gone from the index.
             .Err(.Timeout) => w.refresh(live),
@@ -379,10 +441,35 @@ pub fn run_errands(jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>,
     }
 }
 
+/// Where server thread `server` leaves its orders.
+@derive(Copy)
+struct Desk {
+    server: u64,
+    /// The way to the helper threads, which ends at `MAX_JOBS`.
+    jobs: view std.sync.Channel<Job>,
+    /// The way to the reader threads, which has no end: a connection waits for one order at a time,
+    /// and a script that it subscribed to for one look. Only what is left of connections that ran
+    /// out of time comes on top of that.
+    reads: view std.sync.Channel<Job>,
+    /// Wakes the server thread when something is done.
+    waker: view std.sys.Waker,
+}
+
+/// Sends an order. Gives it back when there is no room for it.
+fn Desk.send(d: Desk, client: Option<Client>, move order: Order) -> Option<Order> {
+    let errand = order.is_errand()
+    let job = Job { server: d.server, client: client, order: move order, waker: std.sys.Waker.share(d.waker) }
+    match std.sync.Channel.try_send(if errand { d.jobs } else { d.reads }, move job) {
+        .Ok(_) => .None,
+        .Err(e) => match move e {
+            .Full { item } => .Some(drop_job(move item)),
+            .Closed { item } => .Some(drop_job(move item)),
+        },
+    }
+}
+
 /// The connections of one server thread.
 struct Lounge {
-    /// The number of the thread.
-    server: u64,
     conns: Map<i32, Conn>,
     /// Those that have `more`.
     again: Vec<i32>,
@@ -448,29 +535,22 @@ fn Lounge.put(mut g: Lounge, mut poll: std.sys.Poller, mut subs: Subs, fd: i32, 
     g.conns.insert(fd, move c)
 }
 
-/// Sends the connection's errand to the helper threads.
-fn Lounge.hand_over(g: Lounge, jobs: std.sync.Channel<Job>, waker: std.sys.Waker, fd: i32, mut c: Conn, cors: Option<str>) needs { std.sys.Clock } {
-    let .Some(order) = std.mem.replace(mut c.errand, .None) else { return }
-    let job = Job { server: g.server, fd: fd, serial: c.serial, order: order, waker: std.sys.Waker.share(waker) }
-    match std.sync.Channel.try_send(jobs, move job) {
-        .Ok(_) => (),
-        .Err(e) => {
-            let order = match move e {
-                .Full { item } => drop_job(move item),
-                .Closed { item } => drop_job(move item),
-            }
-            let complaint = "Too many requests are waiting for bitcoind"
-            let link = c.waiting ?? .Close
-            c.waiting = .None
-            match order {
-                .Http { .. } => push_reply(mut c.outbox, text_reply(503, complaint, .None), cors, link, false),
-                .Electrum { call } => {
-                    c.say(fault_text(call.id, trouble(complaint)))
-                    // There may be more requests from the same line.
-                    c.more = true
-                },
-            }
+/// Sends the connection's order to another thread, if it has one.
+fn Conn.hand_over(mut c: Conn, desk: Desk, fd: i32, cors: Option<str>) needs { std.sys.Clock } {
+    let .Some(order) = std.mem.replace(mut c.order, .None) else { return }
+    let .Some(refused) = desk.send(.Some(Client { fd: fd, serial: c.serial }), move order) else { return }
+    let complaint = "Too many requests are waiting for bitcoind"
+    let link = c.waiting ?? .Close
+    c.waiting = .None
+    match refused {
+        .Http { .. } => push_reply(mut c.outbox, text_reply(503, complaint, .None), cors, link, false),
+        .Electrum { call } => {
+            c.say(fault_text(call.id, trouble(complaint)))
+            // There may be more requests from the same line.
+            c.more = true
         },
+        // There is always room for those.
+        .Look { .. } => (),
     }
 }
 
@@ -516,7 +596,7 @@ fn Lounge.sweep(mut g: Lounge, mut poll: std.sys.Poller, mut subs: Subs, cors: O
         if c.electrum {
             // The protocol has no words for this.
         } else if c.waiting is .Some(_) {
-            push_reply(mut c.outbox, text_reply(503, "bitcoind doesn't answer", .None), cors, .Close, false)
+            push_reply(mut c.outbox, text_reply(503, "This takes too long at the moment", .None), cors, .Close, false)
         } else if c.body && c.outbox.len() == 0 && !c.drained {
             push_reply(mut c.outbox, text_reply(408, "Request timeout", .None), cors, .Close, false)
         }
@@ -546,7 +626,7 @@ fn Lounge.make_room(mut g: Lounge, mut poll: std.sys.Poller, mut subs: Subs) nee
     }
 }
 
-/// The replies for server thread `server`.
+/// The results for server thread `server`.
 fn take_done(done: std.sync.Mutex<Vec<Done>>, server: u64) -> Vec<Done> {
     done.with { all =>
         let mine: Vec<Done> = []
@@ -560,16 +640,34 @@ fn take_done(done: std.sync.Mutex<Vec<Done>>, server: u64) -> Vec<Done> {
 }
 
 /// Sends news to a subscriber, about the block `tip` if there is one, and goes on with its requests.
-fn Lounge.tell(mut g: Lounge, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, waker: std.sys.Waker, mut w: Worker, live: std.sync.Mutex<Live>, fd: i32, tip: Option<Id>, news: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Lounge.tell(mut g: Lounge, mut poll: std.sys.Poller, desk: Desk, mut w: Worker, live: std.sync.Mutex<Live>, fd: i32, tip: Option<Id>, news: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let .Some(c) = g.take(fd) else { return }
     if tip is .Some(_) { c.talk.tip = tip }
     let open = c.tell(news) && (c.more || c.drive(fd, mut w, live, now))
-    g.hand_over(jobs, waker, fd, mut c, .None)
+    c.hand_over(desk, fd, .None)
     g.put(mut poll, mut w.subs, fd, move c, open)
 }
 
+/// Tells the subscribers of entry `at` in `w.subs` the status of their script, if that is news.
+/// Without one, for example because the history got too long, they are not clients any more.
+fn Lounge.spread_status(mut g: Lounge, mut poll: std.sys.Poller, desk: Desk, mut w: Worker, live: std.sync.Mutex<Live>, at: u64, status: std.Result<Option<Id>, Fault>, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fds = w.subs.all[at].fds.clone()
+    let .Ok(fresh) = status else {
+        for fd in fds {
+            let .Some(c) = g.take(fd) else { continue }
+            g.put(mut poll, mut w.subs, fd, move c, false)
+        }
+        return
+    }
+    if fresh == w.subs.all[at].status && !w.subs.all[at].split { return }
+    w.subs.all[at].status = fresh
+    w.subs.all[at].split = false
+    let news = status_news(w.subs.all[at].script, fresh)
+    for fd in fds { g.tell(mut poll, desk, mut w, live, fd, .None, news, now) }
+}
+
 /// Tells the subscribers what is new, for as long as `LOOK_NS`. What is left stays in `w.subs`.
-fn Lounge.spread_news(mut g: Lounge, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>, waker: std.sys.Waker, mut w: Worker, live: std.sync.Mutex<Live>, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Lounge.spread_news(mut g: Lounge, mut poll: std.sys.Poller, desk: Desk, mut w: Worker, live: std.sync.Mutex<Live>, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if !w.refresh(live) { return }
     w.subs.read_log(live)
     if w.ix.version != w.subs.version {
@@ -586,7 +684,7 @@ fn Lounge.spread_news(mut g: Lounge, mut poll: std.sys.Poller, jobs: std.sync.Ch
             }
         }
         for fd in behind {
-            g.tell(mut poll, jobs, waker, mut w, live, fd, .Some(tip), news, now)
+            g.tell(mut poll, desk, mut w, live, fd, .Some(tip), news, now)
         }
     }
     let start = std.sys.Clock.now()
@@ -594,32 +692,53 @@ fn Lounge.spread_news(mut g: Lounge, mut poll: std.sys.Poller, jobs: std.sync.Ch
         let .Some(at) = w.subs.next_due() else { return }
         if looked > 0 && std.sys.Clock.now() > start + LOOK_NS { return }
         let script = w.subs.all[at].script
-        let status = try { w.status(live, script)? } catch {
+        w.start_time()
+        let status: std.Result<Option<Id>, Fault> = try { .Ok(w.status(live, script)?) } catch {
             Stale {} => return,
-            // The history got too long.
-            Fault { .. } => {
-                w.subs.settle(at)
-                for fd in w.subs.all[at].fds.clone() {
-                    let .Some(c) = g.take(fd) else { continue }
-                    g.put(mut poll, mut w.subs, fd, move c, false)
-                }
+            Slow {} => {
+                w.slow = w.slow + 1
+                w.subs.send_away(at)
+                let _ = desk.send(.None, .Look { script: script, seen: w.subs.seen })
                 continue(looked + 1)
             },
+            Fault { code, message } => .Err(Fault { code: code, message: message }),
         }
         w.subs.settle(at)
-        if status == w.subs.all[at].status && !w.subs.all[at].split { continue(looked + 1) }
-        w.subs.all[at].status = status
-        w.subs.all[at].split = false
-        let news = status_news(script, status)
-        for fd in w.subs.all[at].fds.clone() { g.tell(mut poll, jobs, waker, mut w, live, fd, .None, news, now) }
+        g.spread_status(mut poll, desk, mut w, live, at, status, now)
         continue(looked + 1)
     }
 }
 
+/// Takes the result of an order: for a connection, which goes on with it, or for news.
+fn Lounge.take_back(mut g: Lounge, mut poll: std.sys.Poller, desk: Desk, mut w: Worker, live: std.sync.Mutex<Live>, move d: Done, cors: Option<str>, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Done { server: _, client, found } = move d
+    let .Some(Client { fd, serial }) = client else {
+        let .Status { looked } = found else { return }
+        let .Some(at) = w.subs.came_back(looked) else { return }
+        let .Some(status) = looked.status else {
+            w.subs.expect_change(at)
+            return
+        }
+        w.subs.look_again(live, looked)
+        g.spread_status(mut poll, desk, mut w, live, at, status, now)
+        return
+    }
+    let .Some(c) = g.take(fd) else { return }
+    let open = true
+    // The descriptor can be another connection's by now.
+    if c.serial == serial && c.waiting is .Some(_) {
+        c.finish(move found, cors, now)
+        open = c.drive(fd, mut w, live, now)
+        c.hand_over(desk, fd, cors)
+    }
+    g.put(mut poll, mut w.subs, fd, move c, open)
+}
+
 /// Accepts from `listener`, a nonblocking socket, and answers requests until waiting fails.
-/// `server` is this thread's number; requests that bitcoind has a part in go to `jobs`, and their
-/// replies come back in `done`. A thread with subscribers puts its waker in `ears`. It holds `most` connections at a time.
-pub fn serve(listener: i32, server: u64, most: u64, jobs: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, mut w: Worker, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+/// `server` is this thread's number. Requests that bitcoind has a part in go to `jobs`, and those
+/// that take longer than `TURN_NS` to `reads`; the results come back in `done`. A thread with
+/// subscribers puts its waker in `ears`. It holds `most` connections at a time.
+pub fn serve(listener: i32, server: u64, most: u64, jobs: std.sync.Channel<Job>, reads: std.sync.Channel<Job>, done: std.sync.Mutex<Vec<Done>>, ears: std.sync.Mutex<Vec<std.sys.Waker>>, mut w: Worker, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poll) ?? () }
     let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: HELPER })?
@@ -629,7 +748,8 @@ pub fn serve(listener: i32, server: u64, most: u64, jobs: std.sync.Channel<Job>,
     let cors = w.site.cors.clone()
     let electrum = w.site.serves == .Electrum
     if electrum { ears.with { all => all.push(std.sys.Waker.share(waker)) } }
-    let g = Lounge { server: server, conns: Map.new(), again: [], count: 0, held: 0, most: most, full: false, electrum: electrum, spare: std.bytes.Bytes.new() }
+    let g = Lounge { conns: Map.new(), again: [], count: 0, held: 0, most: most, full: false, electrum: electrum, spare: std.bytes.Bytes.new() }
+    let desk = Desk { server: server, jobs: jobs, reads: reads, waker: waker }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let swept = std.sys.Clock.now()
     while true {
@@ -641,12 +761,13 @@ pub fn serve(listener: i32, server: u64, most: u64, jobs: std.sync.Channel<Job>,
             },
         }
         let now = std.sys.Clock.now()
+        w.slow = 0
         for fd in move std.mem.replace(mut g.again, []) {
             let .Some(c) = g.take(fd) else { continue }
             c.queued = false
             // The descriptor can be another connection's by now.
             let open = !c.more || c.drive(fd, mut w, live, now)
-            g.hand_over(jobs, waker, fd, mut c, cors)
+            c.hand_over(desk, fd, cors)
             g.put(mut poll, mut w.subs, fd, move c, open)
         }
         let woken = false
@@ -656,16 +777,7 @@ pub fn serve(listener: i32, server: u64, most: u64, jobs: std.sync.Channel<Job>,
                 g.accept_all(mut poll, mut w.subs, listener, now)
             } else if token == HELPER {
                 woken = true
-                for d in move take_done(done, server) {
-                    let .Some(c) = g.take(d.fd) else { continue }
-                    let open = true
-                    if c.serial == d.serial && c.waiting is .Some(_) {
-                        c.finish(d.reply, cors, now)
-                        open = c.drive(d.fd, mut w, live, now)
-                        g.hand_over(jobs, waker, d.fd, mut c, cors)
-                    }
-                    g.put(mut poll, mut w.subs, d.fd, move c, open)
-                }
+                for d in move take_done(done, server) { g.take_back(mut poll, desk, mut w, live, move d, cors, now) }
             } else {
                 let fd = token.to_i32()
                 if g.conns.get_view(fd) is .Some(c) {
@@ -674,12 +786,12 @@ pub fn serve(listener: i32, server: u64, most: u64, jobs: std.sync.Channel<Job>,
                 }
                 let .Some(c) = g.take(fd) else { continue }
                 let open = c.on_event(fd, mut w, live, now)
-                g.hand_over(jobs, waker, fd, mut c, cors)
+                c.hand_over(desk, fd, cors)
                 g.put(mut poll, mut w.subs, fd, move c, open)
             }
         }
         let second = now > swept + SECOND
-        if electrum && (woken || second || w.subs.next_due() is .Some(_)) { g.spread_news(mut poll, jobs, waker, mut w, live, now) }
+        if electrum && (woken || second || w.subs.next_due() is .Some(_)) { g.spread_news(mut poll, desk, mut w, live, now) }
         g.make_room(mut poll, mut w.subs)
         if second {
             swept = now

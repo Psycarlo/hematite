@@ -21,6 +21,8 @@ fn wrong_params(message: str) -> Fault { Fault { code: -32602, message: message.
 
 fn trouble(message: str) -> Fault { Fault { code: -32603, message: message.clone() } }
 
+fn internal_error() -> Fault { trouble("internal error") }
+
 fn too_long() -> Fault { Fault { code: 1, message: "Too many history entries" } }
 
 /// A request, taken apart.
@@ -120,6 +122,14 @@ fn Call.hash(c: Call) -> [u8; 32] fails { Fault } {
     unhex32(std.bytes.of_str(c.text(0, "hash")?), true) ?? fail wrong_params("non-hex hash")
 }
 
+const SUBSCRIBE: str = "blockchain.scripthash.subscribe"
+
+/// The script that the client subscribes to with this.
+fn Call.subscribes_to(c: Call) -> Option<Id> {
+    if c.method != SUBSCRIBE { return .None }
+    try { .Some(Id { raw: c.hash()? }) } catch { Fault { .. } => .None }
+}
+
 /// Whether bitcoind has a part in the answer.
 pub fn Call.is_errand(c: Call) -> bool {
     c.method == "blockchain.transaction.broadcast" || c.method == "blockchain.transaction.broadcast_package"
@@ -173,11 +183,12 @@ fn loose_history(ix: Index, live: std.sync.Mutex<Live>, script: [u8; 32], limit:
 
 /// The script's transactions: those in the chain in its order, then the unconfirmed ones. Refuses
 /// more than `limit` of them.
-fn script_history(ix: Index, live: std.sync.Mutex<Live>, script: [u8; 32], limit: u64) -> Vec<HistoryLine> fails { Stale, Fault } {
+fn script_history(ix: Index, live: std.sync.Mutex<Live>, script: [u8; 32], limit: u64) -> Vec<HistoryLine> needs { std.sys.Clock } fails { Stale, Fault, Slow } {
     let out: Vec<HistoryLine> = []
-    for r in ix.history(script, 0) {
+    for r in ix.history(script, 0)? {
         let last: Option<u32> = .None
         for i in r.from..r.to {
+            ix.check_round(i - r.from, ROUNDS)?
             let tx = ix.history_row(r.segment, i).tx
             if last == .Some(tx) { continue }
             last = .Some(tx)
@@ -201,8 +212,32 @@ fn status_of(lines: Vec<HistoryLine>) -> Option<Id> {
 }
 
 /// The status of `script` as of now.
-fn Worker.status(w: Worker, live: std.sync.Mutex<Live>, script: Id) -> Option<Id> fails { Stale, Fault } {
+fn Worker.status(w: Worker, live: std.sync.Mutex<Live>, script: Id) -> Option<Id> needs { std.sys.Clock } fails { Stale, Fault, Slow } {
     status_of(script_history(w.ix, live, script.raw, w.site.history_limit)?)
+}
+
+/// What came of a reader thread's look at a script.
+pub struct Looked {
+    script: Id,
+    /// How far the server thread that asked had read the log of touched scripts. Whatever it had
+    /// read is in the status.
+    seen: u64,
+    /// `None` when the thread couldn't open the index.
+    status: Option<std.Result<Option<Id>, Fault>>,
+}
+
+/// Looks at `script`, however long that takes.
+fn Worker.look(mut w: Worker, live: std.sync.Mutex<Live>, script: Id, seen: u64) -> Looked needs { std.sys.Fs, std.sys.Clock } {
+    let status: Option<std.Result<Option<Id>, Fault>> = .None
+    let tries: u32 = 0
+    while status is .None && w.try_again(live, mut tries) {
+        status = try { .Some(.Ok(w.status(live, script)?)) } catch {
+            Fault { code, message } => .Some(.Err(Fault { code: code, message: message })),
+            Stale {} => .None,
+            Slow {} => .None,
+        }
+    }
+    Looked { script: script, seen: seen, status: status }
 }
 
 fn push_status_text(mut out: std.bytes.Bytes, status: Option<Id>) {
@@ -240,17 +275,21 @@ const CHUNK_LEVELS: u64 = 10
 @derive(Copy)
 pub struct ChunkRoot { last: [u8; 32], root: [u8; 32] }
 
-fn Index.header_levels(ix: Index, from: u32, to: u32) -> Vec<Vec<[u8; 32]>> {
+fn Index.header_levels(ix: Index, from: u32, to: u32) -> Vec<Vec<[u8; 32]>> needs { std.sys.Clock } fails { Slow } {
     let hashes: Vec<[u8; 32]> = Vec.with_capacity((to - from).to_u64())
-    for h in from..to { hashes.push(ix.block(h).hash) }
+    for h in from..to {
+        ix.check_row((h - from).to_u64(), BLOCK_ROW)?
+        hashes.push(ix.block(h).hash)
+    }
     merkle_levels(hashes)
 }
 
-fn Worker.chunk_root(mut w: Worker, k: u32) -> [u8; 32] {
+fn Worker.chunk_root(mut w: Worker, k: u32) -> [u8; 32] needs { std.sys.Clock } fails { Slow } {
     let last = w.ix.block((k + 1) * CHUNK - 1).hash
     let at = k.to_u64()
     if at < w.chunks.len() && w.chunks[at].last == last { return w.chunks[at].root }
-    let levels = w.ix.header_levels(k * CHUNK, (k + 1) * CHUNK)
+    // When this takes too long, the chunks before this one are there for the next request.
+    let levels = w.ix.header_levels(k * CHUNK, (k + 1) * CHUNK)?
     let fresh = ChunkRoot { last: last, root: levels[levels.len() - 1][0] }
     // Chunks are asked for in order, so there is never a gap.
     if at < w.chunks.len() { w.chunks[at] = fresh } else { w.chunks.push(fresh) }
@@ -266,10 +305,10 @@ fn hash_with_itself(x: [u8; 32]) -> [u8; 32] {
 
 /// The root of the Merkle tree over the hashes of the headers from 0 to `last`, and the branch for
 /// the one at `height`.
-fn Worker.header_proof(mut w: Worker, height: u32, last: u32) -> (Vec<[u8; 32]>, [u8; 32]) {
+fn Worker.header_proof(mut w: Worker, height: u32, last: u32) -> (Vec<[u8; 32]>, [u8; 32]) needs { std.sys.Clock } fails { Slow } {
     let n = last + 1
     if n <= CHUNK {
-        let levels = w.ix.header_levels(0, n)
+        let levels = w.ix.header_levels(0, n)?
         return (merkle_branch(levels, height.to_u64()), levels[levels.len() - 1][0])
     }
     let branch: Vec<[u8; 32]> = []
@@ -278,11 +317,11 @@ fn Worker.header_proof(mut w: Worker, height: u32, last: u32) -> (Vec<[u8; 32]>,
     for k in 0..(last / CHUNK + 1) {
         let whole = (k + 1) * CHUNK <= n
         if whole && k != mine {
-            tops.push(w.chunk_root(k))
+            tops.push(w.chunk_root(k)?)
             continue
         }
-        if whole { let _ = w.chunk_root(k) }
-        let levels = w.ix.header_levels(k * CHUNK, if whole { (k + 1) * CHUNK } else { n })
+        if whole { let _ = w.chunk_root(k)? }
+        let levels = w.ix.header_levels(k * CHUNK, if whole { (k + 1) * CHUNK } else { n })?
         let top = levels[levels.len() - 1][0]
         if k == mine { branch = merkle_branch(levels, (height % CHUNK).to_u64()) }
         // The last chunk's tree can be lower than the others, and grows by pairing with itself.
@@ -313,7 +352,7 @@ fn Index.check_proof(ix: Index, height: u64, last: u64) fails { Fault } {
     if last > best { fail trouble("cp_height #$last above best block height #$best") }
 }
 
-fn Worker.push_header(mut w: Worker, mut out: std.bytes.Bytes, c: Call) fails { Fault } {
+fn Worker.push_header(mut w: Worker, mut out: std.bytes.Bytes, c: Call) needs { std.sys.Clock } fails { Fault, Slow } {
     let height = c.number(0, "height")?
     let last = c.number_or(1, "cp_height", 0)?
     if height >= w.ix.height_count().to_u64() { fail trouble("missing header") }
@@ -323,7 +362,7 @@ fn Worker.push_header(mut w: Worker, mut out: std.bytes.Bytes, c: Call) fails { 
         return
     }
     w.ix.check_proof(height, last)?
-    let (branch, root) = w.header_proof(h, last.to_u32())
+    let (branch, root) = w.header_proof(h, last.to_u32())?
     out.push_str("{\"branch\":")
     push_hashes(mut out, branch)
     out.push_str(",\"header\":")
@@ -333,7 +372,7 @@ fn Worker.push_header(mut w: Worker, mut out: std.bytes.Bytes, c: Call) fails { 
     out.push_byte('}')
 }
 
-fn Worker.push_headers(mut w: Worker, mut out: std.bytes.Bytes, c: Call) fails { Fault } {
+fn Worker.push_headers(mut w: Worker, mut out: std.bytes.Bytes, c: Call) needs { std.sys.Clock } fails { Fault, Slow } {
     let from = c.number(0, "start_height")?
     let count = min_u64(c.number(1, "count")?, MAX_HEADERS)
     let last = c.number_or(2, "cp_height", 0)?
@@ -345,14 +384,17 @@ fn Worker.push_headers(mut w: Worker, mut out: std.bytes.Bytes, c: Call) fails {
         // Numbers from clients can be too big to add to.
         let end = from + min_u64(count - 1, ANY - from)
         w.ix.check_proof(end, last)?
-        let (branch, top) = w.header_proof(end.to_u32(), last.to_u32())
+        let (branch, top) = w.header_proof(end.to_u32(), last.to_u32())?
         root = .Some(top)
         out.push_str("\"branch\":")
         push_hashes(mut out, branch)
         out.push_byte(',')
     }
     out.push_str("\"count\":$found,\"hex\":\"")
-    for i in 0..found { push_hex(mut out, w.ix.header((from + i).to_u32())) }
+    for i in 0..found {
+        w.ix.check_row(i, BLOCK_ROW)?
+        push_hex(mut out, w.ix.header((from + i).to_u32()))
+    }
     out.push_str("\",\"max\":$MAX_HEADERS")
     if root is .Some(top) {
         out.push_str(",\"root\":")
@@ -363,12 +405,12 @@ fn Worker.push_headers(mut w: Worker, mut out: std.bytes.Bytes, c: Call) fails {
 
 // Transactions and fees
 
-fn Index.push_tx_at(ix: Index, mut out: std.bytes.Bytes, c: Call) fails { Fault } {
+fn Index.push_tx_at(ix: Index, mut out: std.bytes.Bytes, c: Call) needs { std.sys.Clock } fails { Fault, Slow } {
     let height = c.number(0, "height")?
     let pos = c.number(1, "tx_pos")?
     let proven = c.flag(2, "not a bool merkle")?
     if height >= ix.height_count().to_u64() { fail trouble("missing block #$height") }
-    let ids = ix.block_txids(height.to_u32())
+    let ids = ix.block_txids(height.to_u32())?
     if pos >= ids.len() { fail trouble("No tx in position #$pos in block #$height") }
     let id = ids[pos]
     if !proven {
@@ -420,25 +462,35 @@ pub struct Talk {
     answers: std.bytes.Bytes,
     /// Messages that have to wait for `answers`, which may have been overtaken by them.
     later: std.bytes.Bytes,
+    /// What a reader thread found out for the next request.
+    looked: Option<Looked>,
 }
 
 pub fn Talk.new() -> Talk {
-    Talk { scripts: .None, tip: .None, scanned: 0, calls: [], at: 0, batch: false, answers: std.bytes.Bytes.new(), later: std.bytes.Bytes.new() }
+    Talk { scripts: .None, tip: .None, scanned: 0, calls: [], at: 0, batch: false, answers: std.bytes.Bytes.new(), later: std.bytes.Bytes.new(), looked: .None }
 }
 
 fn Talk.watching(t: Talk) -> u64 { if t.scripts is .Some(s) { s.len() } else { 0 } }
 
 /// Roughly how much memory it takes, its part of `Subs` included.
-pub fn Talk.size(t: Talk) -> u64 { t.watching() * WATCHED_BYTES + t.answers.cap() + t.later.cap() }
+pub fn Talk.size(t: Talk) -> u64 {
+    let asked: u64 = 0
+    for c in t.calls { asked = asked + c.len() }
+    t.watching() * WATCHED_BYTES + asked + t.answers.cap() + t.later.cap()
+}
 
 /// Whether the client waits for news.
 pub fn Talk.subscribed(t: Talk) -> bool { t.tip is .Some(_) || t.watching() > 0 }
 
 /// Subscribes to a script, and returns its status.
-fn Talk.subscribe(mut t: Talk, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, script: Id) -> Option<Id> fails { Stale, Fault } {
-    let status = match w.subs.known(script) {
-        .Some(s) => s,
-        .None => w.status(live, script)?,
+fn Talk.subscribe(mut t: Talk, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, script: Id) -> Option<Id> needs { std.sys.Clock } fails { Stale, Fault, Slow } {
+    let looked = std.mem.replace(mut t.looked, .None)
+    if w.subs.known(script) is .Some(_) { looked = .None }
+    let status = if looked is .Some(l) {
+        let found = l.status ?? fail internal_error()
+        found.clone()?
+    } else {
+        w.subs.known(script) ?? w.status(live, script)?
     }
     let scripts = std.mem.replace(mut t.scripts, .None) ?? std.SecureMap.with_key(w.subs.key)
     let short = Short.of(script.raw)
@@ -454,6 +506,7 @@ fn Talk.subscribe(mut t: Talk, fd: i32, mut w: Worker, live: std.sync.Mutex<Live
     }
     t.scripts = .Some(move scripts)
     if !ok { fail Fault { code: 1, message: "Too many subscriptions" } }
+    if looked is .Some(l) { w.subs.look_again(live, l) }
     status
 }
 
@@ -474,9 +527,9 @@ pub fn Talk.leave_all(mut t: Talk, fd: i32, mut subs: Subs) {
 }
 
 /// Appends the result of a request.
-fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, c: Call) needs { std.sys.Fs } fails { Fault, Stale, Truncated, Gone } {
+fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, c: Call) needs { std.sys.Fs, std.sys.Clock } fails { Fault, Stale, Truncated, Gone, Slow } {
     let m = c.method
-    if m == "blockchain.scripthash.subscribe" {
+    if m == SUBSCRIBE {
         push_status_text(mut out, t.subscribe(fd, mut w, live, Id { raw: c.hash()? })?)
     } else if m == "blockchain.scripthash.unsubscribe" {
         push_flag(mut out, t.unsubscribe(fd, mut w, Id { raw: c.hash()? }))
@@ -486,7 +539,7 @@ fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worke
         push_history(mut out, loose_history(w.ix, live, c.hash()?, w.site.history_limit)?)
     } else if m == "blockchain.scripthash.get_balance" {
         let script = c.hash()?
-        let chain = w.ix.stats(live, script)
+        let chain = w.ix.stats(live, script)?
         let pool = live.with { l =>
             l.expect(w.ix)?
             l.pool.stats(Id { raw: script })
@@ -513,9 +566,9 @@ fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worke
     } else if m == "blockchain.transaction.get_merkle" {
         let id = c.hash()?
         let height = c.number(1, "height")?
-        let .Some(tx) = w.ix.find_tx(id) else { fail trouble("tx not found or is unconfirmed") }
-        let here: Option<u32> = if w.ix.height_of(tx).to_u64() == height { .Some(tx) } else { w.ix.find_tx_at(id, height) }
-        w.ix.push_merkle_proof(mut out, here ?? fail wrong_params("invalid confirmation height provided"))
+        let .Some(tx) = w.ix.seek_tx(id)? else { fail trouble("tx not found or is unconfirmed") }
+        let here: Option<u32> = if w.ix.height_of(tx).to_u64() == height { .Some(tx) } else { w.ix.find_tx_at(id, height)? }
+        w.ix.push_merkle_proof(mut out, here ?? fail wrong_params("invalid confirmation height provided"))?
     } else if m == "blockchain.transaction.id_from_pos" {
         w.ix.push_tx_at(mut out, c)?
     } else if m == "blockchain.headers.subscribe" {
@@ -550,30 +603,42 @@ fn Talk.push_result(mut t: Talk, mut out: std.bytes.Bytes, fd: i32, mut w: Worke
 /// The newest block as an id.
 pub fn Index.tip_id(ix: Index) -> Id { Id { raw: ix.block(ix.height_count() - 1).hash } }
 
-/// Answers a request that is no errand.
-fn Talk.answer(mut t: Talk, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, c: Call) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } {
+/// Answers a request that is no errand; `None` when the time in `w.ix` is over.
+fn Talk.answer(mut t: Talk, fd: i32, mut w: Worker, live: std.sync.Mutex<Live>, c: Call) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock } {
     let tries: u32 = 0
-    while tries < TRIES {
-        tries = tries + 1
-        if !w.refresh(live) {
-            std.sys.Clock.sleep(std.time.millis(1))
-            continue
-        }
+    while w.try_again(live, mut tries) {
         let out = std.bytes.Bytes.new()
         try {
             t.push_result(mut out, fd, mut w, live, c)?
-            return answer_text(c.id, out.view_of())
+            return .Some(answer_text(c.id, out.view_of()))
         } catch {
             Stale {} => continue,
-            Fault { code, message } => return fault_text(c.id, Fault { code: code, message: message }),
+            Slow {} => {
+                w.slow = w.slow + 1
+                return .None
+            },
+            Fault { code, message } => return .Some(fault_text(c.id, Fault { code: code, message: message })),
             Truncated { .. } => break,
             Gone {} => {
                 live.with { l => l.lose(w.ix.version) }
-                return fault_text(c.id, trouble(UNREADABLE))
+                return .Some(fault_text(c.id, trouble(UNREADABLE)))
             },
         }
     }
-    fault_text(c.id, trouble("internal error"))
+    // It was for this request.
+    t.looked = .None
+    .Some(fault_text(c.id, internal_error()))
+}
+
+/// Has another thread do what takes too long here for the request `c`, which came as `raw` and was
+/// the last one that was taken.
+fn Talk.pass_on(mut t: Talk, move raw: Vec<u8>, move c: Call, subs: Subs) -> Order {
+    let .Some(script) = c.subscribes_to() else { return .Electrum { call: c } }
+    // Only this thread can subscribe the client, so the request has its turn again when the
+    // script's status is known.
+    t.at = t.at - 1
+    t.calls[t.at] = raw
+    .Look { script: script, seen: subs.seen }
 }
 
 /// Answers a request that bitcoind has a part in.

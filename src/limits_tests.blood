@@ -6,3 +6,10 @@ test "connections leave files for the index" {
     assert conns_per_thread(256, 4) == (14, 14)
     assert conns_per_thread(0, 4) == (1, 1)
 }
+
+test "server threads keep the most block files open" {
+    assert node_files_each(65536, 4) == (32, 2)
+    assert node_files_each(65536, 64) == (3, 2)
+    assert node_files_each(256, 4) == (3, 1)
+    assert node_files_each(0, 4) == (1, 1)
+}

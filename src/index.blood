@@ -32,14 +32,21 @@ pub linear struct Index {
     orphans: Vec<Segment>,
     /// For the blocks that only bitcoind's files have.
     node: std.sync.Mutex<NodeReader>,
+    /// When the time for the request that is being answered is over, in nanoseconds; `ANY` when
+    /// it may take as long as it has to.
+    until: u64,
 }
+
+/// The time for a request is over, and its answer isn't there yet.
+@derive(Copy)
+pub struct Slow {}
 
 pub fn segment_path(dir: str, id: u32) -> str { "$dir/$id.seg" }
 
 pub fn block_path(dir: str, id: u32) -> str { "$dir/$id.blk" }
 
 pub fn Index.new(dir: str, node: NodeDir) -> Index {
-    Index { dir: dir.clone(), version: 0, segments: [], files: [], orphans: [], node: std.sync.Mutex.new(NodeReader.new(node)) }
+    Index { dir: dir.clone(), version: 0, segments: [], files: [], orphans: [], node: std.sync.Mutex.new(NodeReader.new(node)), until: ANY }
 }
 
 fn close_map(move m: std.ReadMap) {
@@ -66,7 +73,7 @@ fn close_files(move all: Vec<BlockFile>) {
 }
 
 pub fn Index.close(move ix: Index) needs { std.sys.Fs } {
-    let Index { dir: _, version: _, segments, files, orphans, node } = move ix
+    let Index { dir: _, version: _, segments, files, orphans, node, until: _ } = move ix
     std.sync.Mutex.into_inner(move node).close()
     close_segments(move segments)
     close_segments(move orphans)
@@ -169,6 +176,32 @@ pub fn Index.follow(mut ix: Index, cat: Catalog) -> bool needs { std.sys.Fs } {
     ix.node.with { r => r.reset() }
     ix.version = cat.version
     true
+}
+
+/// Gives up when the time for the request is over. Whatever a request reads has this before it, or
+/// before the few reads that it comes with.
+fn Index.check_time(ix: Index) needs { std.sys.Clock } fails { Slow } {
+    if ix.until != ANY && std.sys.Clock.now() >= ix.until { fail Slow {} }
+}
+
+/// How many rounds of a loop are for one look at the clock, which takes as long as a third of a round
+/// when all is in memory. From the disk each of them can take a read.
+const ROUNDS: u64 = 8
+
+/// `check_time` in round `i` of a loop, but only in every `nth`.
+fn Index.check_round(ix: Index, i: u64, nth: u64) needs { std.sys.Clock } fails { Slow } {
+    if i % nth == 0 { ix.check_time()? }
+}
+
+/// `check_time` in round `i` of a loop over rows of `size` bytes that are next to each other, once
+/// for each page of them.
+fn Index.check_row(ix: Index, i: u64, size: u64) needs { std.sys.Clock } fails { Slow } { ix.check_round(i, 4096 / size)? }
+
+/// `check_time` before `len` bytes are read at once, which takes too long by itself when they are
+/// many.
+fn Index.check_read(ix: Index, len: u64) needs { std.sys.Clock } fails { Slow } {
+    if ix.until != ANY && len > RUN_BYTES { fail Slow {} }
+    ix.check_time()?
 }
 
 /// The position of block file `id`.
@@ -282,10 +315,11 @@ fn Segment.find_block(s: Segment, hash: [u8; 32]) -> Option<u32> {
 }
 
 /// The height of the block `hash`, when it is in the best chain.
-pub fn Index.find_block(ix: Index, hash: [u8; 32]) -> Option<u32> {
+pub fn Index.find_block(ix: Index, hash: [u8; 32]) -> Option<u32> needs { std.sys.Clock } fails { Slow } {
     let i = ix.segments.len()
     while i > 0 {
         i = i - 1
+        ix.check_time()?
         if ix.segments[i].find_block(hash) is .Some(h) { return .Some(h) }
     }
     .None
@@ -313,10 +347,14 @@ pub fn find_tx_in(raw: [u8], l: Layout, id: [u8]) -> Option<u32> {
 
 fn Segment.find_tx(s: Segment, id: [u8; 32]) -> Option<u32> { find_tx_in(s.table.view_of(), s.layout, id) }
 
-pub fn Index.find_tx(ix: Index, id: [u8; 32]) -> Option<u32> {
+pub fn Index.find_tx(ix: Index, id: [u8; 32]) -> Option<u32> { ix.find_tx_from(id, 0) }
+
+/// `find_tx` for requests: every segment can mean to wait for the disk.
+pub fn Index.seek_tx(ix: Index, id: [u8; 32]) -> Option<u32> needs { std.sys.Clock } fails { Slow } {
     let i = ix.segments.len()
     while i > 0 {
         i = i - 1
+        ix.check_time()?
         if ix.segments[i].find_tx(id) is .Some(tx) { return .Some(tx) }
     }
     .None
@@ -336,10 +374,11 @@ fn Index.find_tx_from(ix: Index, id: [u8; 32], from_tx: u32) -> Option<u32> {
 
 /// Transaction `id` of the block at `height`. Two early coinbases are in two blocks each, and
 /// `find_tx` only finds the newer ones.
-pub fn Index.find_tx_at(ix: Index, id: [u8; 32], height: u64) -> Option<u32> {
+pub fn Index.find_tx_at(ix: Index, id: [u8; 32], height: u64) -> Option<u32> needs { std.sys.Clock } fails { Slow } {
     if height >= ix.height_count().to_u64() { return .None }
     let b = ix.block(height.to_u32())
     for tx in b.first_tx..b.first_tx + b.txs {
+        ix.check_row((tx - b.first_tx).to_u64(), TX_ROW)?
         if ix.txid(tx) == id { return .Some(tx) }
     }
     .None
@@ -475,10 +514,11 @@ pub fn Index.orphaned_txids(ix: Index, hash: [u8; 32]) -> Option<Vec<[u8; 32]>> 
 }
 
 /// The input that spends output `vout` of transaction `tx`: its transaction and its number.
-pub fn Index.spender(ix: Index, tx: u32, vout: u32) -> Option<(u32, u32)> {
+pub fn Index.spender(ix: Index, tx: u32, vout: u32) -> Option<(u32, u32)> needs { std.sys.Clock } fails { Slow } {
     let key = spend_key(tx, vout)
     let i = segment_of_tx(ix.segments, tx)
     while i < ix.segments.len() {
+        ix.check_time()?
         let raw = ix.segments[i].table.view_of()
         let t = ix.segments[i].layout.spends
         let row = t.bound(raw, key)
@@ -496,7 +536,7 @@ pub fn Index.spender(ix: Index, tx: u32, vout: u32) -> Option<(u32, u32)> {
 pub struct HistoryRange { segment: u64, from: u64, to: u64 }
 
 /// The history rows of the script hash from transaction number `from_tx` on, oldest segment first.
-pub fn Index.history(ix: Index, script_hash: [u8; 32], from_tx: u32) -> Vec<HistoryRange> {
+pub fn Index.history(ix: Index, script_hash: [u8; 32], from_tx: u32) -> Vec<HistoryRange> needs { std.sys.Clock } fails { Slow } {
     let hi = std.bytes.load_u64_be(script_hash, 0)
     let lo = std.bytes.load_u64_be(script_hash, 8)
     let out: Vec<HistoryRange> = []
@@ -504,6 +544,7 @@ pub fn Index.history(ix: Index, script_hash: [u8; 32], from_tx: u32) -> Vec<Hist
         let raw = ix.segments[i].table.view_of()
         let l = ix.segments[i].layout
         if l.first_tx + l.txs <= from_tx { continue }
+        ix.check_time()?
         let (first, to) = l.script_rows(raw, hi, lo)
         let from = if l.first_tx < from_tx { l.row_bound(raw, first, to, from_tx) } else { first }
         if to > from { out.push(HistoryRange { segment: i, from: from, to: to }) }

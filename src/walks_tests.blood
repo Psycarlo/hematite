@@ -14,18 +14,18 @@ priv fn coins_text(all: Vec<Utxo>) -> str {
 }
 
 /// Asks about the busy script with what is kept, and with nothing kept.
-priv fn same_answers(ix: Index, live: std.sync.Mutex<Live>, cat: Catalog) -> str needs { std.sys.Random } fails { std.sys.IoError, Refusal } {
+priv fn same_answers(ix: Index, live: std.sync.Mutex<Live>, cat: Catalog) -> str needs { std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Refusal, Slow } {
     let fresh = std.sync.Mutex.new(Live.new(cat)?)
     defer { let _ = std.sync.Mutex.into_inner(move fresh) }
     let script = script_hash_of(0x71)
-    let text = stats_text(ix.stats(live, script))
-    assert text == stats_text(ix.stats(fresh, script))
+    let text = stats_text(ix.stats(live, script)?)
+    assert text == stats_text(ix.stats(fresh, script)?)
     assert coins_text(ix.utxos(live, script, 20000)?) == coins_text(ix.utxos(fresh, script, 20000)?)
     text
 }
 
 test "a long history is not read twice" {
-    provide { std.sys.Random.Live, std.sys.MemFs, std.tasks.PoolTasks } {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks } {
         let zero: [u8; 32] = [0; 32]
         let st = open_store("/ix", no_node())?
         defer st.close()
@@ -39,7 +39,7 @@ test "a long history is not read twice" {
         assert same_answers(st.ix, live, st.cat)? == "1 10000 0 10000 0"
         assert kept_blocks(live, 0x71) == 1
         // A short history is not kept.
-        let _ = st.ix.stats(live, script_hash_of(0x61))
+        let _ = st.ix.stats(live, script_hash_of(0x61))?
         assert kept_blocks(live, 0x61) == 0
 
         // The next block spends one and adds one. What is kept stays as it was, because the rest
@@ -74,7 +74,10 @@ test "a long history is not read twice" {
             let refused = try {
                 let _ = st.ix.utxos(tight, script_hash_of(0x71), 9999)?
                 false
-            } catch { Refusal { .. } => true }
+            } catch {
+                Refusal { .. } => true,
+                Slow {} => false,
+            }
             assert refused
             assert tight.with({ l => l.walks.coins.len() }) == 1
         }

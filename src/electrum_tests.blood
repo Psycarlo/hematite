@@ -188,10 +188,10 @@ test "lines, arrays and nonsense" {
         assert std.text.from_utf8_lossy(c.outbox.view_of()) == "[$pong,$pong]\nnews\n"
         // An errand holds up what comes after it.
         assert chat(mut c, mut w, live, "{\"id\":6,\"method\":\"blockchain.transaction.broadcast\",\"params\":[\"00\"]}\n$ping\n") == ""
-        assert c.waiting is .Some(_) && c.errand is .Some(_)
+        assert c.waiting is .Some(_) && c.order is .Some(_)
         let done = std.bytes.Bytes.new()
         done.push_str("done")
-        c.finish(json_reply(move done, 0), .None, 0)
+        c.finish(.Answer { reply: json_reply(move done, 0) }, .None, 0)
         assert chat(mut c, mut w, live, "") == "$pong\n"
         // Not an Electrum client.
         assert chat(mut c, mut w, live, "GET / HTTP/1.1\r\n").contains("parse error")
@@ -219,7 +219,7 @@ test "proofs for headers over several chunks" {
         for (height, last) in [(0u32, 2099u32), (5, 9), (1023, 1023), (1023, 1024), (1024, 1024), (100, 2047), (2047, 2047), (2048, 2048), (1500, 2050), (2060, 2099), (2099, 2099), (0, 0)] {
             let leaves: Vec<[u8; 32]> = []
             for h in 0..last + 1 { leaves.push(w.ix.block(h).hash) }
-            let (branch, root) = w.header_proof(height, last)
+            let (branch, root) = w.header_proof(height, last)?
             let (want, top) = plain_proof(leaves, height.to_u64())
             assert root == top
             assert branch == want
